@@ -1,0 +1,166 @@
+import { readFile, writeFile, rename, mkdir, opendir, stat, statfs } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { networkInterfaces } from 'node:os'
+import { createMapTileCache } from './map-tiles.mjs'
+import { createVworldSource } from './vworld.mjs'
+import { createGroundTerrain } from './ground-terrain.mjs'
+import { createKoreaMask, nextKoreaTile, koreaModelLinks } from './korea-precache-plan.mjs'
+import { KoreaPrecacheStore } from './korea-precache-store.mjs'
+import { mapRecentlyActive } from './map-activity.mjs'
+
+const MiB = 1024 ** 2, GiB = 1024 ** 3
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+export async function cacheDiskBytes(directory) {
+  let bytes = 0
+  try {
+    const inspect = async names => Promise.all(names.map(async name => {
+      try { const info = await stat(join(directory, name)); if (info.isFile()) bytes += info.blocks * 512 } catch {}
+    }))
+    let batch = []
+    for await (const file of await opendir(directory)) {
+      if (!file.isFile()) continue
+      batch.push(file.name)
+      if (batch.length === 16) { await inspect(batch); batch = [] }
+    }
+    await inspect(batch)
+  } catch (error) { if (error.code !== 'ENOENT') throw error }
+  return bytes
+}
+export function precacheDirectory(config) { return config.koreaPrecache?.directory ?? join(dirname(config.databasePath), 'korea-precache') }
+export function cachePauseReason({ used, limit, freeBytes, minFreeBytes, active, retryAt = 0, hasRoute = true, now = Date.now() }) {
+  if (freeBytes < minFreeBytes) return 'disk-reserve'
+  if (used >= limit - Math.max(128 * MiB, limit * .05)) return 'cache-budget'
+  if (active) return 'waiting-for-map'
+  if (now < retryAt || !hasRoute) return 'network-wait'
+  return null
+}
+
+/** Separate, resumable worker. It shares the existing expiring cache files, not the API's memory or records. */
+export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, services = {} } = {}) {
+  const directory = precacheDirectory(config), options = config.koreaPrecache ?? {}
+  if (options.enabled !== true) throw Error('Korea pre-cache is not enabled in the private server configuration.')
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  const store = new KoreaPrecacheStore(join(directory, 'progress.db'))
+  const boundary = JSON.parse(await readFile(new URL('./data/korea-preload-boundary.geojson', import.meta.url)))
+  const mask = createKoreaMask(boundary)
+  const source = services.source ?? createVworldSource({ config: { ...config, vworld: { ...config.vworld, cache: { ...config.vworld?.cache, memoryLimit: 32 * MiB } } } })
+  if (!source.imageryEnabled) { store.close(); source.close(); throw Error('VWorld satellite imagery must be configured before pre-caching.') }
+  const ground = services.ground ?? createGroundTerrain(config.groundTerrain)
+  const tileDir = config.mapTileCache?.directory ?? join(dirname(config.databasePath), 'map-tiles')
+  const modelDir = config.vworld?.cache?.directory ?? join(dirname(config.databasePath), 'vworld-3d')
+  const tiles = services.tiles ?? createMapTileCache({ directory: tileDir, maxBytes: config.mapTileCache?.maxBytes, memoryLimit: 8 * MiB, vworldFetch: source.imagery, groundTransform: ground.transform, groundVersion: ground.version, concurrency: 1 })
+  const limits = { satellite: config.mapTileCache?.maxBytes ?? 512 * MiB, models: config.vworld?.cache?.maxBytes ?? 512 * MiB }
+  const used = { satellite: 0, models: 0 }, growth = { satellite: 0, models: 0 }
+  const counters = store.get('counters', { satellite: 0, ground: 0, models: 0, metadata: 0, hits: 0, missing: 0, unstorable: 0, errors: 0, downloadedBytes: 0 })
+  const lanes = { satellite: { state: 'starting' }, models: { state: 'starting' } }
+  let closed = false, steps = 0, retryAt = 0, inventoryAt = 0, inventory = null, statusAt = 0, publishing = null, preferModel = false
+  const stop = () => { closed = true; source.close(); tiles.close(); ground.close() }
+  signal?.addEventListener('abort', stop, { once: true })
+  store.add([{ path: 'TG9ENA.json', kind: 'metadata', priority: -1 }])
+  async function measure() {
+    if (inventory) return inventory
+    inventory = Promise.all([cacheDiskBytes(tileDir), cacheDiskBytes(modelDir)]).then(([a, b]) => {
+      used.satellite = a; used.models = b; growth.satellite = 0; growth.models = 0; inventoryAt = Date.now()
+    }).finally(() => { inventory = null })
+    return inventory
+  }
+  async function publish(force = false) {
+    if (publishing) return publishing
+    if (!force && Date.now() - statusAt < 5000) return
+    statusAt = Date.now()
+    const status = { updatedAt: new Date().toISOString(), lanes, counters, cacheBytes: { satellite: used.satellite + growth.satellite, models: used.models + growth.models }, cacheLimits: limits, queue: store.counts(), cursor: store.get('satelliteCursor'), maxSatelliteZoom: 19 }
+    publishing = writeFile(join(directory, 'status.next.json'), JSON.stringify(status, null, 2) + '\n', { mode: 0o600 })
+      .then(() => rename(join(directory, 'status.next.json'), join(directory, 'status.json'))).finally(() => { publishing = null })
+    return publishing
+  }
+  async function ready(kind) {
+    if (closed || signal?.aborted || steps >= maxSteps) return false
+    if (Date.now() - inventoryAt > 300000 || growth.satellite + growth.models > 256 * MiB) await measure()
+    const disk = await statfs(directory)
+    const address = config.vworld?.sourceAddress
+    const reason = cachePauseReason({ used: used[kind] + growth[kind], limit: limits[kind], freeBytes: disk.bavail * disk.bsize,
+      minFreeBytes: options.minFreeBytes ?? 15 * GiB, active: await mapRecentlyActive(directory), retryAt,
+      hasRoute: !address || Object.values(networkInterfaces()).flat().some(info => info?.address === address) })
+    if (reason) { lanes[kind].state = reason; return false }
+    lanes[kind].state = 'running'; return true
+  }
+  function record(kind, result) {
+    counters[kind]++
+    if (result.cache === 'HIT' || result.cache === 'STALE') counters.hits++
+    if (result.cacheable === false || result.expires <= Date.now()) counters.unstorable++
+    else if (result.cache === 'MISS') {
+      counters.downloadedBytes += result.body.length
+      growth[kind === 'models' || kind === 'metadata' ? 'models' : 'satellite'] += result.body.length + 8192
+    }
+  }
+  async function satelliteStep() {
+    const next = nextKoreaTile(store.get('satelliteCursor'), mask)
+    if (!next) { lanes.satellite.state = 'complete'; return false }
+    lanes.satellite.zoom = next.tile.z
+    try {
+      const result = await tiles.get(next.tile, 'warm'); record('satellite', result)
+      if (next.tile.z <= 12 && !closed) {
+        try { record('ground', await tiles.get({ ...next.tile, provider: 'ground' }, 'warm')) } catch { counters.errors++ }
+      }
+      store.set('satelliteCursor', next.cursor)
+    } catch (error) {
+      if (closed) return false
+      if (error.status === 404) { counters.missing++; store.set('satelliteCursor', next.cursor) }
+      else { counters.errors++; retryAt = Date.now() + 30000; lanes.satellite.state = 'network-wait' }
+    }
+    return true
+  }
+  async function modelStep() {
+    const job = store.next(preferModel)
+    if (!job) { lanes.models.state = store.counts().some(row => row.status === 'pending') ? 'retry-wait' : 'complete'; return false }
+    preferModel = job.kind !== 'model'
+    try {
+      const result = await source.get(job.path, 'warm')
+      if (result.cacheable === false || result.expires <= Date.now()) { counters.unstorable++; store.finish(job.path, 'unstorable') }
+      else {
+        record(job.kind === 'model' ? 'models' : 'metadata', result)
+        if (job.kind === 'metadata') store.add(koreaModelLinks(JSON.parse(result.body.toString('utf8')), job.path))
+        store.finish(job.path)
+      }
+    } catch (error) {
+      if (closed) { store.retry(job.path, Date.now() - 60000); return false }
+      if (error.status === 404) { counters.missing++; store.finish(job.path, 'missing') }
+      else if (error.code === 'MODEL_INVALID') { counters.errors++; store.finish(job.path, 'invalid') }
+      else { counters.errors++; store.retry(job.path); retryAt = Date.now() + 30000; lanes.models.state = 'network-wait' }
+    }
+    return true
+  }
+  async function lane(kind, step) {
+    while (!closed && !signal?.aborted && steps < maxSteps) {
+      if (await ready(kind)) {
+        if (await step()) { steps++; store.set('counters', counters) }
+        else if (lanes[kind].state === 'complete') { await publish(true); return }
+      }
+      await publish()
+      await pause(lanes[kind].state === 'running' ? 150 : 1000)
+    }
+  }
+  try {
+    await measure(); await publish(true)
+    await Promise.all([lane('satellite', satelliteStep), lane('models', modelStep)])
+  } finally {
+    stop(); await source.drain(); await tiles.drain(); await publishing
+    if (signal?.aborted) for (const lane of Object.values(lanes)) lane.state = 'stopped'
+    store.set('counters', counters); await measure(); await publish(true); store.close()
+    signal?.removeEventListener('abort', stop)
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.umask(0o077)
+  const config = JSON.parse(await readFile(process.env.WAYTRACE_CONFIG || `${process.env.HOME}/.config/waytrace/server.json`, 'utf8'))
+  if (process.argv[2] === 'status') {
+    try { console.log(await readFile(join(precacheDirectory(config), 'status.json'), 'utf8')) }
+    catch (error) { if (error.code === 'ENOENT') console.log(JSON.stringify({ state: 'not-started' })); else throw error }
+  } else if (process.argv[2] === 'run') {
+    const controller = new AbortController()
+    for (const name of ['SIGTERM', 'SIGINT']) process.on(name, () => controller.abort())
+    await runKoreaPrecache(config, { signal: controller.signal })
+  } else throw Error('Use precache-korea.mjs run or status.')
+}

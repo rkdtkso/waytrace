@@ -1,0 +1,127 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createKoreaMask, nextKoreaTile, koreaModelLinks } from './korea-precache-plan.mjs'
+import { KoreaPrecacheStore } from './korea-precache-store.mjs'
+import { createMapActivity, mapRecentlyActive } from './map-activity.mjs'
+import { runKoreaPrecache, cachePauseReason } from './precache-korea.mjs'
+import { createApiServer } from './app.mjs'
+import { TimelineStore } from './store.mjs'
+import { COOKIE, createSession } from './auth.mjs'
+
+const GiB = 1024 ** 3
+const square = (a, b, c, d) => [[a,b],[c,b],[c,d],[a,d],[a,b]]
+const geometry = rings => ({ features: [{ geometry: { type: 'Polygon', coordinates: rings } }] })
+const area = [126, 33, 130, 39].map(n => n * Math.PI / 180)
+
+test('land mask handles islands, coastline crossings and holes without downloading the surrounding sea', () => {
+  const island = createKoreaMask(geometry([square(2,2,3,3)]), 0)
+  assert.equal(island([0,0,10,10]), true)
+  assert.equal(island([3.5,0,5,4]), false)
+  const hole = createKoreaMask(geometry([square(0,0,10,10), square(4,4,8,8)]), 0)
+  assert.equal(hole([5,5,6,6]), false)
+  assert.equal(hole([3,5,5,6]), true)
+})
+
+test('the national mask covers Seoul, Busan, Jeju and Dokdo and excludes Japan and Pyongyang', async () => {
+  const mask = createKoreaMask(JSON.parse(await readFile(new URL('./data/korea-preload-boundary.geojson', import.meta.url))))
+  for (const [x,y] of [[127.0255,37.6385],[129.0756,35.1796],[126.5312,33.4996],[131.865,37.241]]) assert.ok(mask([x-.001,y-.001,x+.001,y+.001]))
+  for (const [x,y] of [[135.77,35.01],[139.7,35.7],[125.75,39.03]]) assert.equal(mask([x-.001,y-.001,x+.001,y+.001]), false)
+})
+
+test('raster traversal resumes its exact cursor and keeps all requested zoom levels', () => {
+  const options = { minZoom: 6, maxZoom: 8, bounds: [127,37,127.01,37.01] }, seen = new Set(), levels = new Set()
+  let cursor = null
+  for (;;) {
+    const next = nextKoreaTile(cursor, () => true, options)
+    if (!next) break
+    const key = `${next.tile.z}/${next.tile.x}/${next.tile.y}`
+    assert.ok(!seen.has(key)); seen.add(key); levels.add(next.tile.z)
+    cursor = JSON.parse(JSON.stringify(next.cursor))
+  }
+  assert.deepEqual([...levels], [6,7,8])
+  assert.equal(nextKoreaTile(null, () => false, options), null)
+})
+
+test('3D discovery includes nested relative models but excludes foreign regions and external URLs', () => {
+  const children = [
+    { boundingVolume: { region: area }, content: { uri: 'B_0_1.b3dm' } },
+    { boundingVolume: { region: area }, content: { uri: '$S_nested.json' } },
+    { content: { uri: 'https://untrusted.test/a.b3dm' } },
+    { content: { uri: '../../../../outside.b3dm' } },
+    { boundingVolume: { region: [139,35,140,36].map(n=>n*Math.PI/180) }, content: { uri: 'foreign.b3dm' } },
+  ]
+  const links = koreaModelLinks({ root: { children } }, 'TG9ENA/Seoul/tileset.json')
+  assert.deepEqual(links.map(link=>link.path), ['TG9ENA/Seoul/B_0_1.b3dm','TG9ENA/Seoul/$S_nested.json'])
+  assert.deepEqual(links.map(link=>link.kind), ['model','metadata'])
+})
+
+test('model jobs deduplicate, recover interrupted work and respect retry timing after restart', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'waytrace-korea-state-')); t.after(()=>rm(dir,{recursive:true,force:true}))
+  const path = join(dir,'progress.db'), job = { path:'TG9ENA/Seoul/a.b3dm', kind:'model', priority:0 }
+  const first = new KoreaPrecacheStore(path); first.add([job,job]); assert.equal(first.counts()[0].count,1)
+  assert.equal(first.next(true,1000).path,job.path); first.set('satelliteCursor',{z:12,x:34,y:56}); first.close()
+  const resumed = new KoreaPrecacheStore(path); t.after(()=>resumed.close())
+  assert.deepEqual(resumed.get('satelliteCursor'),{z:12,x:34,y:56}); assert.equal(resumed.next(true,1000).path,job.path)
+  resumed.retry(job.path,1000); assert.equal(resumed.next(true,2000),undefined)
+  assert.equal(resumed.next(true,61001).path,job.path); resumed.finish(job.path); assert.equal(resumed.next(true,70000),undefined)
+  assert.equal((await stat(path)).mode&0o777,0o600)
+})
+
+test('the worker yields to map activity, disk reserve, cache budget and unavailable routes', () => {
+  const base={used:0,limit:15*GiB,freeBytes:70*GiB,minFreeBytes:15*GiB,active:false,now:1000}
+  assert.equal(cachePauseReason(base),null)
+  assert.equal(cachePauseReason({...base,used:15*GiB}), 'cache-budget')
+  assert.equal(cachePauseReason({...base,freeBytes:14*GiB}), 'disk-reserve')
+  assert.equal(cachePauseReason({...base,active:true}), 'waiting-for-map')
+  assert.equal(cachePauseReason({...base,retryAt:2000}), 'network-wait')
+  assert.equal(cachePauseReason({...base,hasRoute:false}), 'network-wait')
+})
+
+function services(calls) {
+  const result=body=>({body:Buffer.from(body),cache:'MISS',cacheable:true,expires:Date.now()+3600000})
+  return {
+    source:{imageryEnabled:true,close(){},async drain(){},async get(path){calls.push(path);return result(path.endsWith('.json')?JSON.stringify({root:{boundingVolume:{region:area},content:{uri:'TG9ENA/a.b3dm'}}}):'b3dm model')}},
+    tiles:{close(){},async drain(){},async get(tile){calls.push(`${tile.provider}/${tile.z}/${tile.x}/${tile.y}`);return result('pixels')}},
+    ground:{close(){},version:'test'},
+  }
+}
+test('the worker prepares both sources without opening timeline records and resumes after stopping', async t => {
+  const dir=await mkdtemp(join(tmpdir(),'waytrace-korea-run-'));t.after(()=>rm(dir,{recursive:true,force:true}))
+  const config={databasePath:join(dir,'timeline.db'),koreaPrecache:{enabled:true,directory:join(dir,'worker'),minFreeBytes:0},mapTileCache:{maxBytes:GiB},vworld:{cache:{maxBytes:GiB}}}
+  const first=[];await runKoreaPrecache(config,{maxSteps:4,services:services(first)})
+  assert.ok(first.some(p=>p.startsWith('vworld/')));assert.ok(first.includes('TG9ENA.json'))
+  assert.ok(first.includes('TG9ENA/a.b3dm'))
+  const before=JSON.parse(await readFile(join(dir,'worker/status.json')))
+  const second=[];await runKoreaPrecache(config,{maxSteps:2,services:services(second)})
+  assert.ok(!second.includes('TG9ENA.json'))
+  const after=JSON.parse(await readFile(join(dir,'worker/status.json')))
+  assert.ok(after.counters.satellite>before.counters.satellite);assert.notDeepEqual(after.cursor,before.cursor)
+  await assert.rejects(stat(config.databasePath),{code:'ENOENT'})
+})
+
+test('a live map pauses national requests and a stop signal releases the worker', async t => {
+  const dir=await mkdtemp(join(tmpdir(),'waytrace-korea-active-'));t.after(()=>rm(dir,{recursive:true,force:true}))
+  const config={databasePath:join(dir,'timeline.db'),koreaPrecache:{enabled:true,directory:join(dir,'worker'),minFreeBytes:0},mapTileCache:{maxBytes:GiB},vworld:{cache:{maxBytes:GiB}}}
+  const activity=createMapActivity(config.koreaPrecache.directory);activity.touch();await activity.drain()
+  assert.equal(await mapRecentlyActive(config.koreaPrecache.directory),true)
+  assert.equal(await mapRecentlyActive(config.koreaPrecache.directory,Date.now()+16000),false)
+  const calls=[],controller=new AbortController(),timer=setTimeout(()=>controller.abort(),80)
+  try{await runKoreaPrecache(config,{signal:controller.signal,services:services(calls)})}finally{clearTimeout(timer)}
+  assert.deepEqual(calls,[])
+})
+
+test('only authenticated map requests signal foreground priority to the background worker', async t => {
+  const dir=await mkdtemp(join(tmpdir(),'waytrace-korea-http-')),store=new TimelineStore(join(dir,'test.db'))
+  const directory=join(dir,'worker')
+  const server=createApiServer({store,verify:()=>true,config:{origin:'https://waytrace.test',enrichment:false,codex:false,koreaPrecache:{enabled:true,directory},mapTileCache:{preload:false}},fetchImpl:async()=>new Response(Buffer.from([255,216,255,217]),{headers:{'cache-control':'no-store'}})})
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+  t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));store.close();await rm(dir,{recursive:true,force:true})})
+  const url=`http://127.0.0.1:${server.address().port}/api/map/tiles/imagery/15/27944/12662`
+  assert.equal((await fetch(url)).status,401);assert.equal(await mapRecentlyActive(directory),false)
+  assert.equal((await fetch(url,{headers:{Cookie:`${COOKIE}=${createSession(store)}`}})).status,200)
+  for(let i=0;i<20&&!await mapRecentlyActive(directory);i++)await new Promise(resolve=>setTimeout(resolve,10))
+  assert.equal(await mapRecentlyActive(directory),true)
+})

@@ -1,0 +1,23 @@
+[Unit]
+Description=Waytrace Korea satellite and 3D cache preparation
+After=network-online.target waytrace-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/waytrace
+ExecStart=/usr/bin/flock -n %t/waytrace-precache.lock /usr/bin/node %h/waytrace/server/precache-korea.mjs run
+Environment=NODE_ENV=production
+Environment=WAYTRACE_CONFIG=%h/.config/waytrace/server.json
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=35
+UMask=0077
+NoNewPrivileges=true
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

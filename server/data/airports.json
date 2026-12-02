@@ -1,0 +1,24 @@
+{
+  "note": "Approximate airport reference points with a radius that covers the terminals. Used to name stays inside an airport.",
+  "airports": [
+    { "code": "ICN", "name": "인천국제공항", "coordinate": [126.4407, 37.4602], "radiusMeters": 2500 },
+    { "code": "GMP", "name": "김포국제공항", "coordinate": [126.7906, 37.5583], "radiusMeters": 1500 },
+    { "code": "PUS", "name": "김해국제공항", "coordinate": [128.9382, 35.1795], "radiusMeters": 1500 },
+    { "code": "CJU", "name": "제주국제공항", "coordinate": [126.493, 33.5113], "radiusMeters": 1500 },
+    { "code": "TAE", "name": "대구국제공항", "coordinate": [128.6589, 35.8941], "radiusMeters": 1200 },
+    { "code": "CJJ", "name": "청주국제공항", "coordinate": [127.4991, 36.7166], "radiusMeters": 1200 },
+    { "code": "KWJ", "name": "광주공항", "coordinate": [126.8089, 35.1264], "radiusMeters": 1000 },
+    { "code": "USN", "name": "울산공항", "coordinate": [129.3518, 35.5935], "radiusMeters": 900 },
+    { "code": "RSU", "name": "여수공항", "coordinate": [127.6169, 34.8423], "radiusMeters": 900 },
+    { "code": "KPO", "name": "포항경주공항", "coordinate": [129.4204, 35.9879], "radiusMeters": 900 },
+    { "code": "HIN", "name": "사천공항", "coordinate": [128.0704, 35.0886], "radiusMeters": 900 },
+    { "code": "YNY", "name": "양양국제공항", "coordinate": [128.6692, 38.0613], "radiusMeters": 900 },
+    { "code": "WJU", "name": "원주공항", "coordinate": [127.9604, 37.4381], "radiusMeters": 900 },
+    { "code": "MWX", "name": "무안국제공항", "coordinate": [126.3828, 34.9914], "radiusMeters": 1200 },
+    { "code": "NRT", "name": "나리타국제공항", "coordinate": [140.3929, 35.772], "radiusMeters": 2500 },
+    { "code": "HND", "name": "하네다공항", "coordinate": [139.7798, 35.5494], "radiusMeters": 2000 },
+    { "code": "KIX", "name": "간사이국제공항", "coordinate": [135.244, 34.4347], "radiusMeters": 2500 },
+    { "code": "ITM", "name": "오사카국제공항(이타미)", "coordinate": [135.4382, 34.7855], "radiusMeters": 1500 },
+    { "code": "FUK", "name": "후쿠오카공항", "coordinate": [130.4508, 33.5859], "radiusMeters": 1500 }
+  ]
+}

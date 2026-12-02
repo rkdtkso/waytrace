@@ -1,0 +1,17 @@
+{
+  "origin": "http://127.0.0.1:5173",
+  "host": "127.0.0.1",
+  "port": 5207,
+  "secureCookies": false,
+  "databasePath": "/absolute/path/outside-the-repository/waytrace.db",
+  "auth": { "passwordHash": "GENERATED_BY_NPM_RUN_SETUP" },
+  "tagoKey": "",
+  "enrichment": false,
+  "mapTileCache": { "maxBytes": 536870912, "memoryLimit": 67108864, "preload": true, "esriEnabled": false },
+  "groundTerrain": { "enabled": false, "directory": "/private/path/terrain/fabdem-v1-2-korea", "pythonPath": "/private/path/terrain-runtime/bin/python" },
+  "vworld": { "apiKey": "", "enabled": false, "sourceAddress": "", "search": false, "imagery": false, "preload": true, "cache": { "maxBytes": 536870912, "memoryLimit": 134217728 } },
+  "usedRailLines": [],
+  "opensky": { "clientId": "", "clientSecret": "" },
+  "codex": false,
+  "koreaPrecache": { "enabled": false, "minFreeBytes": 16106127360 }
+}

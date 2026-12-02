@@ -1,0 +1,620 @@
+@import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
+@import "./dayline.css";
+
+/*
+ * Waytrace UI. The map is the main surface. Floating controls (.map-chip, .map-sheet and the .glass aliases) share one
+ * calm surface, and content cards (.card) are solid. Colours are RGB triplets so alpha can be applied with rgb(var(--x) / a).
+ */
+:root {
+  color-scheme: light;
+  --bg: 236 239 244;
+  --surface: 255 255 255;
+  --surface-2: 242 244 248;
+  --line: 214 219 228;
+  --ink: 20 23 31;
+  --ink-2: 78 85 100;
+  --ink-3: 92 99 114;
+  --accent: 214 63 44;
+  --accent-soft: 251 236 234;
+  --on-accent: 255 255 255;
+  --ok: 26 138 84;
+  --warn: 168 98 0;
+  --danger: 205 52 52;
+  --navy: 16 36 62;
+
+  --glass-alpha: 0.36;
+  --glass-alpha-strong: 0.62;
+  --glass-blur: 22px;
+  --glass-sat: 180%;
+  --glass-edge-hi: 255 255 255;
+  --glass-edge-lo: 20 23 31;
+  --edge-hi-a: 0.75;
+  --edge-lo-a: 0.2;
+  --spec-a: 0.5;
+  --glass-shadow: 0 1px 1px rgb(20 23 31 / 0.04), 0 12px 32px -8px rgb(20 23 31 / 0.18), 0 28px 60px -24px rgb(20 23 31 / 0.2);
+  --card-alpha: 0.56;
+  --card-shadow: 0 1px 2px rgb(20 23 31 / 0.05), 0 8px 24px -14px rgb(20 23 31 / 0.18);
+  --wp-a: 239 99 81;
+  --wp-b: 255 154 92;
+  --wp-c: 192 80 154;
+  --blob-o: 0.5;
+
+  --r-glass: 28px;
+  --r-card: 20px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: linear(0, 0.2 3%, 0.52 7%, 0.82 12%, 1.04 18%, 1.12 23%, 1.1 28%, 1.03 36%, 0.99 45%, 1.01 58%, 1 75%, 1);
+
+  --top: 76px;
+  --gutter: 32px;
+  --left: 112px;
+  --nav-h: 0px;
+
+  /* aliases used by the screen components */
+  --wt-bg-base: rgb(var(--bg));
+  --wt-bg-secondary: rgb(var(--surface-2) / 0.7);
+  --wt-bg-card: rgb(var(--surface));
+  --wt-text-primary: rgb(var(--ink));
+  --wt-text-secondary: rgb(var(--ink-2));
+  --wt-text-tertiary: rgb(var(--ink-3));
+  --wt-accent: rgb(var(--accent));
+  --wt-on-accent: rgb(var(--on-accent));
+  --wt-accent-soft: rgb(var(--accent-soft));
+  /* Accent text that stays readable on the soft accent background. */
+  --wt-accent-ink: color-mix(in srgb, rgb(var(--accent)) 72%, rgb(var(--ink)));
+  --wt-navy: rgb(var(--navy));
+  --wt-emerald: rgb(var(--ok));
+  --wt-amber: rgb(var(--warn));
+  --wt-border: rgb(var(--line) / 0.6);
+  --wt-border-strong: rgb(var(--line));
+  --wt-panel-fill-strong: rgb(var(--surface) / 0.78);
+
+  --wt-mode-walk: #646B7A;
+  --wt-mode-bus: #4E5564;
+  --wt-mode-train: #303E50;
+  --wt-mode-subway: #5D6675;
+  --wt-mode-flight: #455C72;
+  --wt-mode-car: #5D6675;
+  --wt-mode-unknown: #646B7A;
+  --wt-mode-bus-on: #FFFFFF;
+  --wt-mode-train-on: #FFFFFF;
+  --wt-mode-subway-on: #FFFFFF;
+  --wt-mode-flight-on: #FFFFFF;
+  --wt-mode-car-on: #FFFFFF;
+  --wt-mode-walk-on: #FFFFFF;
+  --wt-mode-unknown-on: #FFFFFF;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: 10 11 15;
+  --surface: 22 24 30;
+  --surface-2: 33 36 44;
+  --line: 52 56 67;
+  --ink: 238 241 247;
+  --ink-2: 171 178 193;
+  --ink-3: 150 157 172;
+  --accent: 239 99 81;
+  --accent-soft: 65 39 40;
+  --on-accent: 22 12 10;
+  --ok: 82 201 140;
+  --warn: 240 178 70;
+  --danger: 255 105 97;
+  --navy: 29 55 88;
+
+  --glass-alpha: 0.3;
+  --glass-alpha-strong: 0.52;
+  --glass-edge-lo: 0 0 0;
+  --edge-hi-a: 0.42;
+  --edge-lo-a: 0.45;
+  --spec-a: 0.17;
+  --glass-shadow: 0 1px 1px rgb(0 0 0 / 0.3), 0 14px 36px -8px rgb(0 0 0 / 0.55), 0 30px 64px -24px rgb(0 0 0 / 0.6);
+  --card-alpha: 0.5;
+  --card-shadow: 0 1px 2px rgb(0 0 0 / 0.35), 0 10px 28px -14px rgb(0 0 0 / 0.6);
+  --blob-o: 0.72;
+
+  --wt-mode-walk: #A0A7B5;
+  --wt-mode-bus: #B7BEC9;
+  --wt-mode-train: #E4E8EF;
+  --wt-mode-subway: #A4AFBD;
+  --wt-mode-flight: #CBD6E0;
+  --wt-mode-car: #A4AFBD;
+  --wt-mode-unknown: #A0A7B5;
+  --wt-mode-bus-on: #15171F;
+  --wt-mode-train-on: #15171F;
+  --wt-mode-subway-on: #15171F;
+  --wt-mode-flight-on: #15171F;
+  --wt-mode-car-on: #15171F;
+  --wt-mode-walk-on: #15171F;
+  --wt-mode-unknown-on: #15171F;
+}
+
+@media (max-width: 1023.98px) {
+  :root {
+    --top: 20px;
+    --gutter: 16px;
+    --left: 0px;
+    --nav-h: calc(60px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+}
+
+body {
+  font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  /* Korean lines break between words, not inside them. A word longer than the line still breaks so it cannot overflow. */
+  word-break: keep-all;
+  overflow-wrap: break-word;
+  color: rgb(var(--ink));
+  background: rgb(var(--bg));
+  min-height: 100dvh;
+  text-rendering: optimizeLegibility;
+}
+
+html {
+  background-color: rgb(var(--bg));
+  overscroll-behavior-y: none;
+  -webkit-text-size-adjust: 100%;
+}
+
+::selection {
+  background: rgb(var(--accent) / 0.28);
+}
+
+.bare-input:focus-visible {
+  outline: none;
+}
+
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid rgb(var(--accent));
+  outline-offset: 2px;
+}
+
+@layer base {
+  button {
+    font: inherit;
+    color: inherit;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Large display numbers use the serif face, as Dayline does for its D-day count. */
+.numeral {
+  font-family: "Noto Serif KR", AppleMyungjo, Batang, serif;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums lining-nums;
+  letter-spacing: -0.02em;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--ink-3) / 0.4) transparent;
+  }
+}
+
+@layer components {
+/* ---------- controls: one calm surface for every floating control ---------- */
+/* Position yields to the absolute and fixed utilities because these rules live in the components layer. */
+.glass,
+.glass-strong,
+.frosted,
+.frosted-strong {
+  position: relative;
+  border-radius: var(--r, var(--r-glass));
+  background-color: rgb(var(--surface) / 0.9);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  backdrop-filter: blur(24px) saturate(160%);
+  border: 0.5px solid rgb(var(--line) / 0.75);
+  box-shadow: 0 8px 28px -10px rgb(0 0 0 / 0.3), 0 1px 2px rgb(0 0 0 / 0.08);
+  color: rgb(var(--ink));
+}
+
+.press {
+  transition: transform 520ms var(--ease-spring), background-color 160ms ease, opacity 160ms ease;
+}
+.press:active:not(:disabled) {
+  transform: scale(0.965);
+  transition-duration: 110ms, 160ms, 160ms;
+}
+
+/* ---------- content card ---------- */
+.card {
+  background-color: rgb(var(--surface));
+  border: 1px solid rgb(var(--line) / 0.75);
+  border-radius: var(--r-card);
+  box-shadow: var(--card-shadow);
+  color: rgb(var(--ink));
+}
+.mode-badge {
+  color: var(--mode-color, var(--wt-mode-bus));
+  background-color: color-mix(in srgb, var(--mode-color, var(--wt-mode-bus)) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--mode-color, var(--wt-mode-bus)) 26%, transparent);
+}
+.card-interactive {
+  transition: transform 420ms var(--ease-spring), box-shadow 240ms ease, border-color 160ms ease;
+  cursor: pointer;
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .card-interactive:hover {
+    transform: translateY(-2px);
+    border-color: rgb(var(--accent) / 0.45);
+  }
+}
+.card-interactive:active {
+  transform: scale(0.99);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass,
+  .glass-strong,
+  .frosted,
+  .frosted-strong {
+    background-color: rgb(var(--surface));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .press, .card-interactive { transition: none; }
+  .press:active:not(:disabled), .card-interactive:active { transform: none; }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --card-alpha: 1;
+    --glass-alpha: 1;
+    --glass-alpha-strong: 1;
+  }
+}
+
+/* ---------- page frame ---------- */
+.app-content {
+  position: relative;
+  z-index: 1;
+  min-height: 100dvh;
+  padding: calc(var(--top) + env(safe-area-inset-top, 0px)) var(--gutter) 32px calc(var(--left) + var(--gutter));
+}
+@media (max-width: 1023.98px) {
+  .app-content {
+    padding-bottom: calc(var(--nav-h) + 28px);
+  }
+}
+/* The map pages fill the window and place their own controls on top of the map. */
+.app-content[data-bleed="true"] {
+  padding: 0;
+  min-height: 0;
+}
+/* a page is a column that fills the window. Its workspace takes the height left under the header. */
+.page-frame {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - var(--top) - 32px);
+  min-height: 560px;
+}
+.workspace {
+  flex: 1 1 0;
+  min-height: 0;
+}
+@media (min-width: 1024px) {
+  .app-content[data-pinned="true"] {
+    --left: 208px;
+  }
+}
+@media (max-width: 1023.98px) {
+  .page-frame {
+    height: auto;
+    min-height: 0;
+  }
+}
+
+@layer components {
+/* ---------- small helpers ---------- */
+.field-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: rgb(var(--ink-2));
+}
+
+.segment-selected {
+  background: rgb(var(--surface));
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.14);
+}
+[data-theme="dark"] .segment-selected {
+  background: rgb(255 255 255 / 0.16);
+}
+
+/* light edge and corner highlight for solid coloured surfaces such as the detail banner */
+.glossy-edge {
+  background-image: radial-gradient(circle at 20% -10%, rgba(255, 255, 255, 0.22), transparent 260px);
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.6),
+    inset -1px -1px 0 rgba(0, 0, 0, 0.25),
+    0 10px 22px rgba(0, 0, 0, 0.16);
+}
+
+}
+
+/* maps */
+.maplibregl-ctrl-bottom-left,
+.maplibregl-ctrl-bottom-right {
+  opacity: 0.45;
+  transform: scale(0.8);
+  transform-origin: bottom right;
+  pointer-events: none;
+}
+.maplibregl-canvas {
+  outline: none;
+}
+
+/* ---------- map-first layout ---------- */
+/* Controls that sit on the map use a calm, mostly opaque surface so they stay legible over any tile. */
+.map-chip,
+.map-sheet {
+  background-color: rgb(var(--surface) / 0.84);
+  -webkit-backdrop-filter: blur(26px) saturate(170%);
+  backdrop-filter: blur(26px) saturate(170%);
+  border: 0.5px solid rgb(var(--line) / 0.75);
+  box-shadow: 0 8px 28px -10px rgb(0 0 0 / 0.3), 0 1px 2px rgb(0 0 0 / 0.08);
+  color: rgb(var(--ink));
+}
+.map-chip {
+  border-radius: var(--r, 999px);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .map-chip,
+  .map-sheet {
+    background-color: rgb(var(--surface));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+.map-layout {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  --map-top: calc(env(safe-area-inset-top, 0px) + 76px);
+  --map-left: 12px;
+  --map-bottom: calc(var(--nav-h) + var(--sheet-h, 112px));
+}
+/* Keep the map's measured size and GPU resources when another screen opens. */
+.timeline-cache[aria-hidden="true"],
+.timeline-cache[aria-hidden="true"] * {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+.map-top-bar {
+  position: absolute;
+  z-index: 35;
+  top: calc(env(safe-area-inset-top, 0px) + 12px);
+  left: 12px;
+  right: 12px;
+}
+.map-tools {
+  position: absolute;
+  z-index: 20;
+  top: var(--map-top);
+  right: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.map-floating {
+  position: absolute;
+  z-index: 25;
+  left: 12px;
+  right: 12px;
+  bottom: calc(var(--map-bottom) + 12px);
+}
+.map-overlay-bottom {
+  position: absolute;
+  z-index: 20;
+  left: max(16px, var(--map-left, 0px));
+  right: 16px;
+  bottom: calc(var(--map-bottom, 0px) + 16px);
+}
+
+/* Everything that sits on the map is hidden while the sheet covers it. The credit stays in the sheet. */
+@media (max-width: 1023.98px) {
+  .map-layout[data-snap="full"] .map-attribution,
+  .map-layout[data-snap="full"] .map-notice,
+  .map-layout[data-snap="full"] .map-tools {
+    visibility: hidden;
+  }
+}
+
+/* The tab bar sits along the bottom edge of a phone held upright. */
+.tab-bar {
+  position: fixed;
+  z-index: 40;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--nav-h);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  border-radius: 0;
+  border-width: 0.5px 0 0;
+  background-color: rgb(var(--surface) / 0.94);
+}
+.tab-bar-items {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  height: 60px;
+}
+
+/* Phone: a bottom sheet above the tab bar. It rests at three heights and follows the finger while dragged. */
+.map-sheet {
+  position: absolute;
+  z-index: 30;
+  left: 0;
+  right: 0;
+  bottom: var(--nav-h);
+  height: var(--sheet-h, 112px);
+  max-height: calc(100dvh - var(--nav-h) - env(safe-area-inset-top, 0px) - 72px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 24px 24px 0 0;
+  border-bottom: 0;
+  transition: height 320ms var(--ease-out);
+}
+.map-sheet[data-dragging="true"] {
+  transition: none;
+}
+.map-sheet-handle {
+  flex: none;
+  touch-action: none;
+  cursor: grab;
+}
+.map-sheet-grip {
+  display: block;
+  width: 40px;
+  height: 5px;
+  margin: 9px auto 7px;
+  border-radius: 999px;
+  background-color: rgb(var(--ink-3) / 0.45);
+}
+.map-sheet-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 16px 20px;
+}
+/* Cards inside the sheet sit directly on its surface. */
+.map-sheet .card {
+  background-color: rgb(var(--surface-2) / 0.6);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-color: rgb(var(--line) / 0.5);
+}
+
+/* Wide window or a phone held sideways: the sheet becomes a panel on the left edge of the map. */
+@media (min-width: 1024px), (orientation: landscape) and (max-height: 599.98px) {
+  .map-layout {
+    --panel-w: 408px;
+    --map-top: 76px;
+    --map-left: calc(var(--left) + var(--panel-w) + 16px);
+    --map-bottom: 0px;
+  }
+  .map-top-bar {
+    top: 16px;
+    left: var(--left);
+    right: 96px;
+  }
+  .map-tools {
+    top: 84px;
+    right: 16px;
+  }
+  .map-floating {
+    left: var(--map-left);
+    right: 16px;
+    bottom: 16px;
+    display: flex;
+    justify-content: center;
+  }
+  .map-sheet {
+    max-height: none;
+    top: 76px;
+    left: var(--left);
+    right: auto;
+    bottom: 16px;
+    width: var(--panel-w);
+    height: auto;
+    border-radius: 24px;
+    border-bottom: 0.5px solid rgb(var(--line) / 0.75);
+    transition: none;
+  }
+  .map-sheet[data-collapsed="true"] {
+    bottom: auto;
+    width: auto;
+    max-width: var(--panel-w);
+    border-radius: 999px;
+  }
+  .map-sheet-handle {
+    cursor: default;
+  }
+}
+
+/* Phone held sideways. The tab bar becomes a slim rail, the map keeps the rest of the screen and the panel is narrow. */
+@media (orientation: landscape) and (max-height: 599.98px) and (max-width: 1023.98px) {
+  :root {
+    --nav-h: 0px;
+    --nav-w: calc(56px + env(safe-area-inset-left, 0px));
+    --left: calc(var(--nav-w) + 8px);
+    --top: 12px;
+  }
+  .map-layout {
+    --panel-w: clamp(296px, 40vw, 344px);
+    --map-top: 68px;
+  }
+  .map-top-bar {
+    top: 8px;
+    right: auto;
+    width: calc(var(--panel-w) + 120px);
+  }
+  .map-tools {
+    top: 68px;
+    right: calc(8px + env(safe-area-inset-right, 0px));
+  }
+  .map-floating {
+    right: calc(70px + env(safe-area-inset-right, 0px));
+    bottom: 8px;
+  }
+  .map-sheet {
+    top: 68px;
+    bottom: 8px;
+    border-radius: 20px;
+  }
+  .tab-bar {
+    top: 0;
+    bottom: 0;
+    right: auto;
+    left: 0;
+    width: var(--nav-w);
+    height: auto;
+    padding: 0 0 0 env(safe-area-inset-left, 0px);
+    border-width: 0 0.5px 0 0;
+  }
+  .tab-bar-items {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    height: 100%;
+  }
+  .tab-bar-items > button {
+    min-height: 56px;
+  }
+}

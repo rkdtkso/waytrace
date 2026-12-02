@@ -1,0 +1,20 @@
+[Unit]
+Description=Waytrace private timeline API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/waytrace
+ExecStart=/usr/bin/node %h/waytrace/server/index.mjs
+Environment=NODE_ENV=production
+Environment=WAYTRACE_CONFIG=%h/.config/waytrace/server.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+MemoryMax=768M
+
+[Install]
+WantedBy=default.target
