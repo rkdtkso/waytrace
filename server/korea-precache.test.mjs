@@ -16,6 +16,51 @@ const square = (a, b, c, d) => [[a,b],[c,b],[c,d],[a,d],[a,b]]
 const geometry = rings => ({ features: [{ geometry: { type: 'Polygon', coordinates: rings } }] })
 const area = [126, 33, 130, 39].map(n => n * Math.PI / 180)
 
+async function parallelFixture(t,extra={}){
+ const dir=await mkdtemp(join(tmpdir(),'waytrace-parallel-'));t.after(()=>rm(dir,{recursive:true,force:true}))
+ const config={databasePath:join(dir,'timeline.db'),koreaPrecache:{enabled:true,directory:join(dir,'worker'),minFreeBytes:0,requestDelayMs:0,...extra},mapTileCache:{maxBytes:GiB},vworld:{cache:{maxBytes:GiB}}}
+ const store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'));store.add([{path:'TG9ENA.json',kind:'metadata',priority:-1}]);store.finish('TG9ENA.json');store.set('satelliteCursor',{z:15,x:28064,y:12576});store.close()
+ return config
+}
+
+test('parallel raster commits only the successful prefix and retries an out-of-order failure',async t=>{
+ const config=await parallelFixture(t,{satelliteConcurrency:3}),mock=services([]),calls=[]
+ mock.tiles.get=async tile=>{const i=calls.push(tile)-1;await new Promise(r=>setTimeout(r,[30,5,1][i]));if(i===1)throw Error('temporary failure');return{body:Buffer.from('pixels'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ await runKoreaPrecache(config,{maxSteps:3,services:mock})
+ const mask=createKoreaMask(JSON.parse(await readFile(new URL('./data/korea-preload-boundary.geojson',import.meta.url)))),first=nextKoreaTile({z:15,x:28064,y:12576},mask)
+ let store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'))
+ assert.equal(calls.length,3);assert.deepEqual(store.get('satelliteCursor'),first.cursor);assert.equal(store.get('counters').satellite,2);store.close()
+ const retries=[],second=services([]);second.tiles.get=async tile=>{retries.push(tile);return{body:Buffer.from('pixels'),cache:'HIT',cacheable:true,expires:Date.now()+60000}}
+ await runKoreaPrecache(config,{maxSteps:3,services:second});assert.deepEqual(retries[0],calls[1])
+})
+
+test('model batch claims distinct jobs and downloads them concurrently',async t=>{
+ const config=await parallelFixture(t,{modelConcurrency:3}),store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'))
+ store.add(Array.from({length:3},(_,i)=>({path:`TG9ENA/test-${i}.b3dm`,kind:'model',priority:0})));store.close()
+ const mock=services([]),seen=[];let active=0,peak=0
+ mock.source.get=async path=>{seen.push(path);peak=Math.max(peak,++active);await new Promise(r=>setTimeout(r,20));active--;return{body:Buffer.from('b3dm'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ mock.tiles.get=async()=>{await new Promise(r=>setTimeout(r,80));return{body:Buffer.from('pixels'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ await runKoreaPrecache(config,{maxSteps:3,services:mock});assert.equal(peak,3);assert.equal(new Set(seen).size,3)
+ const after=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'));try{assert.equal(after.counts().find(r=>r.kind==='model'&&r.status==='done').count,3)}finally{after.close()}
+})
+
+test('a raster failure does not pause healthy model downloads',async t=>{
+ const config=await parallelFixture(t),store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'));store.add(Array.from({length:3},(_,i)=>({path:`TG9ENA/healthy-${i}.b3dm`,kind:'model',priority:0})));store.close()
+ const mock=services([]),controller=new AbortController();let downloaded=0
+ mock.tiles.get=async()=>{throw Error('imagery temporarily offline')}
+ mock.source.get=async()=>{await new Promise(r=>setTimeout(r,5));downloaded++;return{body:Buffer.from('b3dm'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ const timer=setTimeout(()=>controller.abort(),100)
+ try{await runKoreaPrecache(config,{signal:controller.signal,services:mock})}finally{clearTimeout(timer)}
+ assert.equal(downloaded,3)
+})
+
+test('stopping a parallel batch retains its cursor when unfinished requests resolve after close',async t=>{
+ const config=await parallelFixture(t,{satelliteConcurrency:3}),mock=services([]),controller=new AbortController()
+ mock.tiles.get=async()=>{controller.abort();return{body:Buffer.from('pixels'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ await runKoreaPrecache(config,{signal:controller.signal,services:mock})
+ const store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'));try{assert.deepEqual(store.get('satelliteCursor'),{z:15,x:28064,y:12576})}finally{store.close()}
+})
+
 test('land mask handles islands, coastline crossings and holes without downloading the surrounding sea', () => {
   const island = createKoreaMask(geometry([square(2,2,3,3)]), 0)
   assert.equal(island([0,0,10,10]), true)

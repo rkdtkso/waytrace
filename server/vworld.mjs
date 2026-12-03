@@ -111,7 +111,8 @@ export function selectVworldRegions(regions, bounds, zoom, focus) {
 }
 
 /** Authenticated, fixed-provider relay with private, bounded model caching. */
-export function createVworldSource({ config, downloadImpl = download, archive: providedArchive }) {
+export function createVworldSource({ config, downloadImpl = download, archive: providedArchive,warmConcurrency=2 }) {
+  if(!Number.isInteger(warmConcurrency)||warmConcurrency<1||warmConcurrency>6)throw Error('Invalid model warm concurrency')
   const options = config.vworld || {}, key = options.apiKey
   const enabled = options.enabled !== false && typeof key === 'string' && UUID.test(key)
   const controller = new AbortController()
@@ -131,7 +132,7 @@ export function createVworldSource({ config, downloadImpl = download, archive: p
   const cache = createVworldAssetCache({ archive, directory: enabled ? options.cache?.directory ?? (config.databasePath ? join(dirname(config.databasePath), 'vworld-3d') : null) : null, maxBytes: options.cache?.maxBytes, memoryLimit: options.cache?.memoryLimit })
   let active = 0, activeWarm = 0, closed = false, catalogPromise = null, catalogUntil = 0
   const pump = () => {
-    while (!closed && active < 8 && (foreground.length || (background.length && activeWarm < 2))) {
+    while (!closed && active < 8 && (foreground.length || (background.length && activeWarm < warmConcurrency))) {
       const warm = !foreground.length, task = warm ? background.shift() : foreground.shift(); active++
       if (warm) activeWarm++
       Promise.resolve().then(task.run).then(task.resolve, task.reject).finally(() => { active--; if (warm) activeWarm--; pump() })

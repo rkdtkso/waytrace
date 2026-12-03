@@ -16,8 +16,8 @@ UMask=0077
 NoNewPrivileges=true
 Nice=15
 IOSchedulingClass=idle
-CPUQuota=50%
-MemoryMax=512M
+CPUQuota=100%
+MemoryMax=1G
 
 [Install]
 WantedBy=default.target

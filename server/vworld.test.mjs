@@ -89,3 +89,10 @@ test('background cache work reserves connections for visible models', async () =
     assert.equal(started.filter(path => path.includes('warm-')).length, 2)
   } finally { release(); await Promise.allSettled(warm); source.close() }
 })
+
+test('national collector can use six background connections and preserve foreground capacity',async()=>{
+ const started=[];let release;const gate=new Promise(r=>{release=r})
+ const source=createVworldSource({config:{vworld:{apiKey:key}},warmConcurrency:6,downloadImpl:async url=>{started.push(url.pathname);if(url.pathname.includes('warm-'))await gate;return{status:200,headers:{'cache-control':'max-age=60'},body:Buffer.from('b3dm original')}}})
+ const jobs=Array.from({length:8},(_,i)=>source.get(`TG9ENA/warm-${i}.b3dm`,'warm'))
+ try{await new Promise(r=>setImmediate(r));assert.equal(started.length,6);await source.get('TG9ENA/visible.b3dm');assert.equal(started.length,7)}finally{release();await Promise.all(jobs);source.close()}
+})
