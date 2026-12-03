@@ -9,10 +9,11 @@ import { createGroundTerrain } from './ground-terrain.mjs'
 import { createKoreaMask, nextKoreaTile, koreaModelLinks } from './korea-precache-plan.mjs'
 import { KoreaPrecacheStore } from './korea-precache-store.mjs'
 import { mapRecentlyActive } from './map-activity.mjs'
+import { createCacheInventory } from './cache-inventory.mjs'
 
 const MiB = 1024 ** 2, GiB = 1024 ** 3
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
-export async function cacheDiskBytes(directory) {
+export async function cacheDiskBytes(directory, { signal } = {}) {
   let bytes = 0
   try {
     const inspect = async names => Promise.all(names.map(async name => {
@@ -20,11 +21,13 @@ export async function cacheDiskBytes(directory) {
     }))
     let batch = []
     for await (const file of await opendir(directory)) {
+      signal?.throwIfAborted()
       if (!file.isFile()) continue
       batch.push(file.name)
       if (batch.length === 16) { await inspect(batch); batch = [] }
     }
     await inspect(batch)
+    signal?.throwIfAborted()
   } catch (error) { if (error.code !== 'ENOENT') throw error }
   return bytes
 }
@@ -59,7 +62,12 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   const modelDir = config.vworld?.cache?.directory ?? join(dirname(config.databasePath), 'vworld-3d')
   const tiles = services.tiles ?? createMapTileCache({ archive, directory: tileDir, maxBytes: config.mapTileCache?.maxBytes, memoryLimit: 8 * MiB, vworldFetch: source.imagery, groundTransform: ground.transform, groundVersion: ground.version, concurrency: concurrency.satellite })
   const limits = { satellite: config.mapTileCache?.maxBytes ?? 512 * MiB, models: config.vworld?.cache?.maxBytes ?? 512 * MiB }
-  const used = { satellite: 0, models: 0 }, growth = { satellite: 0, models: 0 }
+  const inventoryController = new AbortController()
+  const scan = services.cacheDiskBytes ?? cacheDiskBytes
+  const inventory = createCacheInventory({ now: services.inventoryNow ?? Date.now, scan: async () => {
+    const [satellite, models] = await Promise.all([scan(tileDir, { signal: inventoryController.signal }), scan(modelDir, { signal: inventoryController.signal })])
+    return { satellite, models }
+  } })
   const counters = store.get('counters', { satellite: 0, ground: 0, models: 0, metadata: 0, hits: 0, missing: 0, unstorable: 0, errors: 0, downloadedBytes: 0 })
   const lanes = { satellite: { state: 'starting' }, models: { state: 'starting' } }
   const retryAt={satellite:0,models:0}
@@ -76,23 +84,23 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     store.recordError(event)
     console.error(JSON.stringify({ event: 'precache-error', ...event }))
   }
-  let closed = false, steps = 0, inventoryAt = 0, inventory = null, markerCheckedAt = 0, statusAt = 0, publishing = null, preferModel = false
-  const stop = () => { closed = true; source.close(); tiles.close(); ground.close() }
+  let closed = false, steps = 0, markerCheckedAt = 0, evictedAt = 0, statusAt = 0, publishing = null, preferModel = false
+  const stop = () => { closed = true; inventoryController.abort(); source.close(); tiles.close(); ground.close() }
   signal?.addEventListener('abort', stop, { once: true })
   store.add([{ path: 'TG9ENA.json', kind: 'metadata', priority: -1 }])
-  async function measure() {
-    if (inventory) return inventory
+  function refreshInBackground() {
     const startedAt = Date.now()
-    inventory = Promise.all([cacheDiskBytes(tileDir), cacheDiskBytes(modelDir)]).then(([a, b]) => {
-      used.satellite = a; used.models = b; growth.satellite = 0; growth.models = 0; inventoryAt = startedAt
-    }).finally(() => { inventory = null })
-    return inventory
+    void inventory.refresh().catch(error => {
+      if (closed) return
+      counters.errors++
+      failure(error, { lane: 'inventory', kind: 'inventory', target: 'cache-inventory', startedAt })
+    })
   }
   async function publish(force = false) {
     if (publishing) return publishing
     if (!force && Date.now() - statusAt < 5000) return
     statusAt = Date.now()
-    const status = { updatedAt: new Date().toISOString(), lanes, counters, concurrency,requestDelayMs,cacheBytes: { satellite: used.satellite + growth.satellite, models: used.models + growth.models }, cacheLimits: limits, queue: store.counts(), cursor: store.get('satelliteCursor'), maxSatelliteZoom: 19,
+    const status = { updatedAt: new Date().toISOString(), lanes, counters, concurrency,requestDelayMs,cacheBytes: inventory.bytes(), cacheInventory: inventory.status(), cacheLimits: limits, queue: store.counts(), cursor: store.get('satelliteCursor'), maxSatelliteZoom: 19,
       activeModels: [...activeJobs].map(([path, startedAt]) => ({ path, startedAt: new Date(startedAt).toISOString(), elapsedMs: Date.now() - startedAt })), recentErrors: store.recentErrors() }
     publishing = writeFile(join(directory, 'status.next.json'), JSON.stringify(status, null, 2) + '\n', { mode: 0o600 })
       .then(() => rename(join(directory, 'status.next.json'), join(directory, 'status.json'))).finally(() => { publishing = null })
@@ -102,11 +110,11 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     if (closed || signal?.aborted || steps >= maxSteps) return false
     if (archive && Date.now() - markerCheckedAt >= 5000) {
       markerCheckedAt = Date.now()
-      try { if ((await stat(join(archive.options.directory, 'evicted'))).mtimeMs > inventoryAt) await measure() } catch (error) { if (error.code !== 'ENOENT') throw error }
+      try { evictedAt = (await stat(join(archive.options.directory, 'evicted'))).mtimeMs } catch (error) { if (error.code !== 'ENOENT') throw error }
     }
-    if (Date.now() - inventoryAt > 300000 || growth.satellite + growth.models > 256 * MiB) await measure()
+    if (inventory.due(evictedAt)) refreshInBackground()
     const disk = await statfs(directory)
-    const reason = cachePauseReason({ used: used[kind] + growth[kind], limit: limits[kind], freeBytes: disk.bavail * disk.bsize,
+    const reason = cachePauseReason({ used: inventory.bytes()[kind], limit: limits[kind], freeBytes: disk.bavail * disk.bsize,
       minFreeBytes: options.minFreeBytes ?? 15 * GiB, active: await mapRecentlyActive(directory), retryAt:retryAt[kind],
       hasRoute: vworldRouteReady(config.vworld) })
     if (reason) { lanes[kind].state = reason; return false }
@@ -118,7 +126,7 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     if (result.cacheable === false || result.expires <= Date.now()) counters.unstorable++
     else if (result.cache === 'MISS') {
       counters.downloadedBytes += result.body.length
-      growth[kind === 'models' || kind === 'metadata' ? 'models' : 'satellite'] += result.body.length + 8192
+      inventory.add(kind === 'models' || kind === 'metadata' ? 'models' : 'satellite', result.body.length + 8192)
     }
   }
   async function satelliteStep() {
@@ -188,14 +196,19 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
       await pause(lanes[kind].state === 'running' ? requestDelayMs : 1000)
     }
   }
+  const heartbeat = setInterval(() => { void publish().catch(() => console.error('Precache status update failed')) }, 5000)
   try {
-    await measure(); await publish(true)
+    lanes.satellite.state = lanes.models.state = 'checking-cache'
+    await publish(true)
+    try { await inventory.refresh() } catch (error) { if (!closed) throw error; return }
+    await publish(true)
     // Each slot refills independently; a slow model cannot hold the other slots.
     await Promise.all([lane('satellite', satelliteStep), ...Array.from({length:concurrency.models},()=>lane('models', modelStep))])
   } finally {
-    stop(); await source.drain(); await tiles.drain(); archive?.close(); await publishing
+    clearInterval(heartbeat)
+    stop(); await source.drain(); await tiles.drain(); await inventory.drain().catch(() => {}); archive?.close(); await publishing
     if (signal?.aborted) for (const lane of Object.values(lanes)) lane.state = 'stopped'
-    store.set('counters', counters); await measure(); await publish(true); store.close()
+    store.set('counters', counters); await publish(true); store.close()
     signal?.removeEventListener('abort', stop)
   }
 }

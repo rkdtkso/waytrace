@@ -33,6 +33,26 @@ test('raster slots refill before a slow head request finishes without advancing 
  try{await fourth;const db=new DatabaseSync(join(config.koreaPrecache.directory,'progress.db'),{readOnly:true});try{assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM state WHERE key='satelliteCursor'").get().value),{z:15,x:28064,y:12576})}finally{db.close()};assert.ok(count>3)}finally{controller.abort();release();await run;clearTimeout(timeout)}
 })
 
+test('downloads continue while the periodic cache inventory is still scanning',async t=>{
+ const config=await parallelFixture(t),mock=services([]),controller=new AbortController()
+ let clock=0,scans=0,downloads=0,release
+ const slow=new Promise(resolve=>{release=resolve})
+ mock.inventoryNow=()=>clock
+ mock.cacheDiskBytes=async()=>{if(++scans>2)await slow;return 0}
+ mock.tiles.get=async()=>{
+  downloads++;clock=600000
+  if(downloads===4)setImmediate(()=>{controller.abort();release()})
+  return{body:Buffer.from('pixels'),cache:'MISS',cacheable:true,expires:Date.now()+60000}
+ }
+ const timer=setTimeout(()=>{controller.abort();release()},3000)
+ try{await runKoreaPrecache(config,{signal:controller.signal,services:mock})}finally{clearTimeout(timer)}
+ assert.equal(scans,4)
+ assert.equal(downloads,4,'The fourth download must finish before the scan is released')
+ const status=JSON.parse(await readFile(join(config.koreaPrecache.directory,'status.json')))
+ assert.ok(status.cacheBytes.satellite>=Buffer.byteLength('pixels')+8192)
+ assert.equal(status.cacheInventory.scanning,false)
+})
+
 test('parallel raster commits only the successful prefix and retries an out-of-order failure',async t=>{
  const config=await parallelFixture(t,{satelliteConcurrency:3}),mock=services([]),calls=[]
  mock.tiles.get=async tile=>{const i=calls.push(tile)-1;await new Promise(r=>setTimeout(r,[30,5,1][i]));if(i===1)throw Error('temporary failure');return{body:Buffer.from('pixels'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
