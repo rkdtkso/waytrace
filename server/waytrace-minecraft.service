@@ -1,0 +1,26 @@
+[Unit]
+Description=Waytrace Minecraft world after verified national map archive
+After=network-online.target waytrace-archive.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/waytrace
+ExecStart=/usr/bin/flock -n %t/waytrace-minecraft.lock /usr/bin/node %h/waytrace/server/minecraft-export.mjs run
+Environment=NODE_ENV=production
+Environment=WAYTRACE_CONFIG=%h/.config/waytrace/server.json
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=GDAL_NUM_THREADS=1
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=100%
+MemoryMax=2G
+
+[Install]
+WantedBy=default.target

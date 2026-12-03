@@ -116,7 +116,7 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
       store.set('satelliteCursor', next.cursor)
     } catch (error) {
       if (closed) return false
-      if (error.status === 404) { counters.missing++; store.set('satelliteCursor', next.cursor) }
+      if (error.status === 404) { counters.missing++;store.missingTile(next.tile);store.set('satelliteCursor',next.cursor) }
       else { counters.errors++; retryAt = Date.now() + 30000; lanes.satellite.state = 'network-wait' }
     }
     return true

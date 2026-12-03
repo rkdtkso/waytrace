@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
 import { HttpError } from './store.mjs'
 import { authenticated, cookie, createSession, passwordVerifier, sessionToken, tokenHash } from './auth.mjs'
 import { createRoadRouter } from './road-routing.mjs'
@@ -106,6 +107,12 @@ export function createApiServer({ config, store, fetchImpl = fetch, verify = pas
       }
       if (!authenticated(store, request)) throw new HttpError(401, '로그인이 필요합니다.')
       if (url.pathname === '/api/map/archive/status' && request.method === 'GET') { json(200, archive ? await archive.status() : { enabled: false }); return }
+      if(url.pathname==='/api/map/minecraft/status'&&request.method==='GET'){
+        if(config.minecraftExport?.enabled!==true){json(200,{enabled:false});return}
+        try{json(200,JSON.parse(await readFile(join(config.minecraftExport.directory??join(dirname(config.databasePath),'minecraft-export'),'status.json'),'utf8')))}
+        catch{json(200,{state:'not-started'})}
+        return
+      }
       if (url.pathname === '/api/map/vworld/config' && request.method === 'GET') { json(200, { enabled: vworld.enabled, ...(vworld.searchEnabled ? { search: true } : {}), ...(vworld.imageryEnabled ? { imagery: true } : {}) }); return }
       if (url.pathname === '/api/map/search' && request.method === 'GET') { json(200, { places: await vworld.search(url.searchParams.get('q')) }); return }
       if (url.pathname === '/api/map/vworld/tilesets' && request.method === 'GET') {

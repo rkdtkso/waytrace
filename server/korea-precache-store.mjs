@@ -11,6 +11,7 @@ export class KoreaPrecacheStore {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs (path TEXT PRIMARY KEY, kind TEXT NOT NULL, priority INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS missing_tiles(key TEXT PRIMARY KEY);
       CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status,kind,priority,path);
       UPDATE jobs SET status='pending' WHERE status='running';`)
   }
@@ -30,6 +31,7 @@ export class KoreaPrecacheStore {
     return row
   }
   finish(path, status = 'done') { this.db.prepare('UPDATE jobs SET status=?,retry_at=0 WHERE path=?').run(status, path) }
+  missingTile({z,x,y}) { this.db.prepare('INSERT OR IGNORE INTO missing_tiles(key) VALUES(?)').run(`vworld-${z}-${x}-${y}`) }
   retry(path, now = Date.now()) { this.db.prepare("UPDATE jobs SET status='pending',attempts=attempts+1,retry_at=? WHERE path=?").run(now + 60000, path) }
   counts() { return this.db.prepare('SELECT kind,status,count(*) AS count FROM jobs GROUP BY kind,status').all() }
   close() { this.db.close() }

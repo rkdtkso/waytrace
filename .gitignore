@@ -42,3 +42,8 @@ private/
 *.pack
 map-archive/
 rclone.conf
+minecraft-export/
+*.mca
+*.mcc
+level.dat
+__pycache__/

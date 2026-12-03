@@ -19,6 +19,8 @@
     "@deck.gl/geo-layers": "^9.4.2",
     "@deck.gl/maplibre": "^9.4.2",
     "@loaders.gl/3d-tiles": "^4.5.5",
+    "@loaders.gl/textures": "^4.5.5",
+    "draco3d": "^1.5.7",
     "framer-motion": "^12.4.7",
     "lucide-react": "^0.475.0",
     "maplibre-gl": "^6.19.0",

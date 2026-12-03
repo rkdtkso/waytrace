@@ -55,6 +55,8 @@ test('private endpoints reject guests, enforce origin and revoke sessions on log
   assert.equal((await f.request('/api/timeline', { cookie })).status, 200)
   assert.equal((await f.request('/api/map/archive/status')).status, 401)
   assert.deepEqual(await (await f.request('/api/map/archive/status',{cookie})).json(),{enabled:false})
+  assert.equal((await f.request('/api/map/minecraft/status')).status,401)
+  assert.deepEqual(await(await f.request('/api/map/minecraft/status',{cookie})).json(),{enabled:false})
   assert.equal((await f.request('/api/session', { cookie, method: 'DELETE' })).status, 200)
   assert.equal((await f.request('/api/timeline', { cookie })).status, 401)
 })
