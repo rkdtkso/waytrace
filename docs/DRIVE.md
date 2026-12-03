@@ -46,6 +46,20 @@
 
 디스크 여유 공간이 `minFreeBytes` 아래로 내려가면 이미 검증한 로컬 사본을 더 정리한다. 이 정리는 자료를 모으는 동안이나 다운로드를 일시 중지한 동안에도 실행한다.
 
+### 남겨 둔 15GiB 중 10GiB를 순환 작업 공간으로 쓰기
+
+기존 지도 캐시 한도와 별도로 임시 묶음 공간을 최대 10GiB까지 허용하고, 최소 5GiB를 남기려면 비공개 설정에 다음 값을 적용한다. 기존 설정의 다른 필드는 유지한다.
+
+```json
+{
+  "mapArchive": { "maxStagingBytes": 10737418240, "minFreeBytes": 5368709120 },
+  "koreaPrecache": { "minFreeBytes": 5368709120 },
+  "minecraftExport": { "minFreeBytes": 5368709120 }
+}
+```
+
+`maxStagingBytes`는 임시 파일의 상한이며, 10GiB가 가득 찰 때까지 업로드를 미루는 설정은 아니다. 기본 128MiB 묶음을 계속 올리고 원본과 manifest의 검증이 끝난 임시 파일부터 비운다. 기존 로컬 지도 사본도 검증된 버전만 캐시 한도에 맞춰 정리하므로 같은 공간을 반복 사용할 수 있다. 업로드 실패 시 해당 사본을 남기며, 공간이 부족하면 새 수집을 대기시킨다. 설정 변경 후 아카이브·전국 수집·Minecraft 작업 서비스를 재시작한다.
+
 Linux에서는 서비스 파일의 설치 경로와 Node 경로를 맞춘 뒤 `systemctl --user link "$PWD/server/waytrace-archive-http.service" "$PWD/server/waytrace-archive.service"`와 `systemctl --user enable --now waytrace-archive-http.service waytrace-archive.service`로 시작한다. 기존 API와 전국 미리 받기 서비스도 새 설정으로 재시작한다. `GET /api/map/archive/status`는 로그인 후 상태를 확인하는 API다.
 
 복구가 필요하면 아카이브 워커를 멈추고 읽기 전용 HTTP 서비스가 켜진 상태에서 `restore-index`를 실행한다. 작은 manifest를 하나씩 받아 인덱스를 재구축하므로 전체 원본이나 수GB의 manifest를 로컬에 먼저 내려받지 않는다. 완료 후 워커를 다시 시작한다. Drive의 pack과 manifest를 임의로 삭제하거나 수정하면 복구가 불가능할 수 있다.
