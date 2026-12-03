@@ -82,3 +82,31 @@ test('invalid proxy settings fail closed without leaking proxy credentials', () 
     assert.throws(() => createVworldSource({ config: config(url) }), error => error.status === 503 && !error.message.includes('fixture-secret'))
   }
 })
+
+test('a full request deadline releases stalled SOCKS negotiation without closing the source', async t => {
+  const fixture = await socksFixture(t, true)
+  const source = createVworldSource({ config: config(fixture.proxyUrl), requestTimeoutMs: 150 })
+  t.after(() => source.close())
+  await assert.rejects(source.get('TG9ENA/stalled.b3dm'), error => {
+    assert.equal(error.status, 502)
+    assert.deepEqual(error.upstream, { provider: 'vworld', stage: 'deadline', code: 'ETIMEDOUT' })
+    return true
+  })
+  await source.drain()
+  assert.equal(source.stats().cache.pending, 0)
+})
+
+test('provider deadlines free slots and preserve safe HTTP and transport diagnostics', async t => {
+  let stalledSignal
+  const source = createVworldSource({ config: config('socks5h://127.0.0.1:1080'), requestTimeoutMs: 25, downloadImpl: async (url, { signal }) => {
+    if (url.pathname.endsWith('stalled.b3dm')) { stalledSignal = signal; return new Promise(() => {}) }
+    if (url.pathname.endsWith('http.b3dm')) return { status: 503, headers: {}, body: Buffer.alloc(0) }
+    throw Object.assign(new Error('secret URL and credentials must stay private'), { code: 'ECONNRESET' })
+  } })
+  t.after(() => source.close())
+  await assert.rejects(source.get('TG9ENA/stalled.b3dm'), error => error.upstream?.code === 'ETIMEDOUT')
+  assert.equal(stalledSignal.aborted, true)
+  await assert.rejects(source.get('TG9ENA/http.b3dm'), error => error.upstream?.status === 503 && error.status === 502)
+  await assert.rejects(source.get('TG9ENA/reset.b3dm'), error => error.upstream?.code === 'ECONNRESET' && !error.message.includes('secret'))
+  await source.drain()
+})

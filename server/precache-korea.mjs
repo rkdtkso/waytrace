@@ -63,6 +63,19 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   const counters = store.get('counters', { satellite: 0, ground: 0, models: 0, metadata: 0, hits: 0, missing: 0, unstorable: 0, errors: 0, downloadedBytes: 0 })
   const lanes = { satellite: { state: 'starting' }, models: { state: 'starting' } }
   const retryAt={satellite:0,models:0}
+  const activeJobs = new Map()
+  function failure(error, { lane, kind, target, startedAt, attempt = 1, retryAt: retry = null }) {
+    // Never persist raw error text, URLs, headers or credentials from providers.
+    const safeCode = value => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,39}$/.test(value) ? value : null
+    const status = value => Number.isInteger(value) && value >= 100 && value <= 599 ? value : null
+    const event = { time: new Date().toISOString(), lane, kind, target,
+      status: status(error?.status), upstreamStatus: status(error?.upstream?.status),
+      code: safeCode(error?.code), transportCode: safeCode(error?.upstream?.code),
+      stage: ['http','transport','deadline'].includes(error?.upstream?.stage) ? error.upstream.stage : error?.code === 'MODEL_INVALID' ? 'validation' : 'request',
+      attempt, elapsedMs: Date.now() - startedAt, retryAt: retry ? new Date(retry).toISOString() : null }
+    store.recordError(event)
+    console.error(JSON.stringify({ event: 'precache-error', ...event }))
+  }
   let closed = false, steps = 0, inventoryAt = 0, inventory = null, markerCheckedAt = 0, statusAt = 0, publishing = null, preferModel = false
   const stop = () => { closed = true; source.close(); tiles.close(); ground.close() }
   signal?.addEventListener('abort', stop, { once: true })
@@ -79,7 +92,8 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     if (publishing) return publishing
     if (!force && Date.now() - statusAt < 5000) return
     statusAt = Date.now()
-    const status = { updatedAt: new Date().toISOString(), lanes, counters, concurrency,requestDelayMs,cacheBytes: { satellite: used.satellite + growth.satellite, models: used.models + growth.models }, cacheLimits: limits, queue: store.counts(), cursor: store.get('satelliteCursor'), maxSatelliteZoom: 19 }
+    const status = { updatedAt: new Date().toISOString(), lanes, counters, concurrency,requestDelayMs,cacheBytes: { satellite: used.satellite + growth.satellite, models: used.models + growth.models }, cacheLimits: limits, queue: store.counts(), cursor: store.get('satelliteCursor'), maxSatelliteZoom: 19,
+      activeModels: [...activeJobs].map(([path, startedAt]) => ({ path, startedAt: new Date(startedAt).toISOString(), elapsedMs: Date.now() - startedAt })), recentErrors: store.recentErrors() }
     publishing = writeFile(join(directory, 'status.next.json'), JSON.stringify(status, null, 2) + '\n', { mode: 0o600 })
       .then(() => rename(join(directory, 'status.next.json'), join(directory, 'status.json'))).finally(() => { publishing = null })
     return publishing
@@ -116,14 +130,15 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
       cursor=next.cursor;const entry={...next,done:false};entries.push(entry);lanes.satellite.zoom=next.tile.z;return entry
     }
     const fetchTile=async next=>{
+      const startedAt=Date.now(),target=`${next.tile.z}/${next.tile.x}/${next.tile.y}`
       try{
         const result=await tiles.get(next.tile,'warm');if(closed||signal?.aborted)return false;record('satellite',result)
-        if(next.tile.z<=12&&!closed){try{record('ground',await tiles.get({...next.tile,provider:'ground'},'warm'))}catch{counters.errors++}}
+        if(next.tile.z<=12&&!closed){try{record('ground',await tiles.get({...next.tile,provider:'ground'},'warm'))}catch(error){counters.errors++;failure(error,{lane:'satellite',kind:'ground',target,startedAt})}}
         return true
       }catch(error){
         if(closed)return false
         if(error.status===404){counters.missing++;store.missingTile(next.tile);return true}
-        counters.errors++;retryAt.satellite=Date.now()+30000;lanes.satellite.state='network-wait';failed=true;return false
+        counters.errors++;retryAt.satellite=Date.now()+30000;failure(error,{lane:'satellite',kind:'satellite',target,startedAt,retryAt:retryAt.satellite});lanes.satellite.state='network-wait';failed=true;return false
       }
     }
     await Promise.all(Array.from({length:concurrency.satellite},async()=>{
@@ -138,6 +153,7 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     return entries.length
   }
   async function modelJob(job) {
+    const startedAt=Date.now();activeJobs.set(job.path,startedAt)
     try {
       const result = await source.get(job.path, 'warm')
       if(closed||signal?.aborted){store.retry(job.path,Date.now()-60000);return false}
@@ -150,16 +166,16 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     } catch (error) {
       if (closed) { store.retry(job.path, Date.now() - 60000); return false }
       if (error.status === 404) { counters.missing++; store.finish(job.path, 'missing') }
-      else if (error.code === 'MODEL_INVALID') { counters.errors++; store.finish(job.path, 'invalid') }
-      else { counters.errors++; store.retry(job.path); retryAt.models = Date.now() + 30000; lanes.models.state = 'network-wait' }
-    }
+      else if (error.code === 'MODEL_INVALID') { counters.errors++; store.finish(job.path, 'invalid'); failure(error,{lane:'models',kind:job.kind,target:job.path,startedAt,attempt:job.attempts+1}) }
+      else { counters.errors++; store.retry(job.path); retryAt.models = Date.now() + 30000; failure(error,{lane:'models',kind:job.kind,target:job.path,startedAt,attempt:job.attempts+1,retryAt:retryAt.models+30000});lanes.models.state = 'network-wait' }
+    } finally { activeJobs.delete(job.path) }
     return true
   }
   async function modelStep(){
-    const jobs=[]
-    for(let i=0;i<concurrency.models;i++){const job=store.next(preferModel);if(!job)break;jobs.push(job);preferModel=job.kind!=='model'}
-    if(!jobs.length){lanes.models.state=store.counts().some(row=>row.status==='pending')?'retry-wait':'complete';return false}
-    await Promise.all(jobs.map(modelJob));return jobs.length
+    const job=store.next(preferModel)
+    if(!job){const counts=store.counts();lanes.models.state=counts.some(row=>row.status==='pending'||row.status==='running')?'retry-wait':'complete';return false}
+    preferModel=job.kind!=='model'
+    await modelJob(job);return 1
   }
   async function lane(kind, step) {
     while (!closed && !signal?.aborted && steps < maxSteps) {
@@ -174,7 +190,8 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   }
   try {
     await measure(); await publish(true)
-    await Promise.all([lane('satellite', satelliteStep), lane('models', modelStep)])
+    // Each slot refills independently; a slow model cannot hold the other slots.
+    await Promise.all([lane('satellite', satelliteStep), ...Array.from({length:concurrency.models},()=>lane('models', modelStep))])
   } finally {
     stop(); await source.drain(); await tiles.drain(); archive?.close(); await publishing
     if (signal?.aborted) for (const lane of Object.values(lanes)) lane.state = 'stopped'

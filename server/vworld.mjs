@@ -22,7 +22,7 @@ async function download(url, { localAddress, agent, origin, signal, headers = {}
       if (error) reject(error); else resolve(value)
     }
     const abort = () => {
-      const error = new Error('Provider request aborted')
+      const error = signal?.reason instanceof Error ? signal.reason : new Error('Provider request aborted')
       request?.destroy(error); finish(error)
     }
     if (signal?.aborted) { abort(); return }
@@ -44,7 +44,7 @@ async function download(url, { localAddress, agent, origin, signal, headers = {}
         } catch (error) { finish(error) }
       })
     })
-    request.on('timeout', () => request.destroy(new Error('Provider timeout')))
+    request.on('timeout', () => request.destroy(Object.assign(new Error('Provider socket timeout'), { code: 'ESOCKETTIMEDOUT' })))
     request.on('error', error => finish(error)); request.end()
   })
 }
@@ -111,7 +111,8 @@ export function selectVworldRegions(regions, bounds, zoom, focus) {
 }
 
 /** Authenticated, fixed-provider relay with private, bounded model caching. */
-export function createVworldSource({ config, downloadImpl = download, archive: providedArchive,warmConcurrency=2,connectionLimit=8 }) {
+export function createVworldSource({ config, downloadImpl = download, archive: providedArchive,warmConcurrency=2,connectionLimit=8,requestTimeoutMs=60000 }) {
+  if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 300000) throw Error('Invalid provider request deadline')
   if(!Number.isInteger(connectionLimit)||connectionLimit<4||connectionLimit>42||!Number.isInteger(warmConcurrency)||warmConcurrency<1||warmConcurrency>connectionLimit-2)throw Error('Invalid model warm concurrency')
   const options = config.vworld || {}, key = options.apiKey
   const enabled = options.enabled !== false && typeof key === 'string' && UUID.test(key)
@@ -144,10 +145,34 @@ export function createVworldSource({ config, downloadImpl = download, archive: p
   })
   async function receive(url, { priority, tag, headers } = {}) {
     try {
-      const result = await schedule(() => downloadImpl(url, headers ? { ...transport, headers } : transport), priority, tag)
-      if (result.status !== 200 && !(result.status === 304 && headers)) throw new HttpError(result.status === 404 || result.status === 204 ? 404 : 502, '브이월드 3D 데이터를 불러오지 못했습니다.')
+      const result = await schedule(async () => {
+        // Socket inactivity alone does not bound agent queues, SOCKS/TLS setup,
+        // or a response that never ends. Release the slot even on these stalls.
+        const deadline = new AbortController()
+        const timeout = setTimeout(() => deadline.abort(Object.assign(new Error('Provider request deadline exceeded'), { code: 'ETIMEDOUT' })), requestTimeoutMs)
+        const signal = AbortSignal.any([controller.signal, deadline.signal])
+        let abort
+        try {
+          return await new Promise((resolve, reject) => {
+            abort = () => reject(signal.reason)
+            signal.addEventListener('abort', abort, { once: true })
+            if (signal.aborted) { abort(); return }
+            Promise.resolve().then(() => downloadImpl(url, { ...transport, signal, ...(headers ? { headers } : {}) })).then(resolve, reject)
+          })
+        } finally { clearTimeout(timeout); signal.removeEventListener('abort', abort) }
+      }, priority, tag)
+      if (result.status !== 200 && !(result.status === 304 && headers)) {
+        const error = new HttpError(result.status === 404 || result.status === 204 ? 404 : 502, '브이월드 3D 데이터를 불러오지 못했습니다.')
+        error.upstream = { provider: 'vworld', stage: 'http', status: result.status }
+        throw error
+      }
       return result
-    } catch (error) { throw error instanceof HttpError ? error : new HttpError(502, '브이월드 3D 지도에 연결하지 못했습니다.') }
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      const wrapped = new HttpError(502, '브이월드 3D 지도에 연결하지 못했습니다.')
+      wrapped.upstream = { provider: 'vworld', stage: error?.code === 'ETIMEDOUT' ? 'deadline' : 'transport', code: typeof error?.code === 'string' && /^[A-Z0-9_]{1,40}$/.test(error.code) ? error.code : 'CONNECTION_FAILED' }
+      throw wrapped
+    }
   }
   async function asset(path, priority = 'foreground') {
     if (!enabled) throw new HttpError(503, '실제 3D 지도가 설정되지 않았습니다.')

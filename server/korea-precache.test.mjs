@@ -54,6 +54,30 @@ test('model batch claims distinct jobs and downloads them concurrently',async t=
  const after=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'));try{assert.equal(after.counts().find(r=>r.kind==='model'&&r.status==='done').count,3)}finally{after.close()}
 })
 
+test('healthy model slots keep refilling while one model remains stuck',async t=>{
+ const config=await parallelFixture(t,{modelConcurrency:2}),store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'))
+ store.add(Array.from({length:5},(_,i)=>({path:`TG9ENA/slot-${i}.b3dm`,kind:'model',priority:0})));store.close()
+ const mock=services([]),controller=new AbortController();let release,healthy=0
+ const stuck=new Promise(resolve=>{release=resolve})
+ mock.source.get=async path=>{if(path.endsWith('slot-0.b3dm'))await stuck;else{healthy++;if(healthy===4)setImmediate(()=>{controller.abort();release()})}return{body:Buffer.from('b3dm'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ const timer=setTimeout(()=>{controller.abort();release()},3000)
+ try{await runKoreaPrecache(config,{signal:controller.signal,services:mock})}finally{clearTimeout(timer)}
+ assert.equal(healthy,4)
+})
+
+test('request diagnostics survive restart and omit raw provider secrets',async t=>{
+ const config=await parallelFixture(t),store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'))
+ store.add([{path:'TG9ENA/bad.b3dm',kind:'model',priority:0}]);store.close()
+ const mock=services([]),controller=new AbortController()
+ mock.source.get=async()=>{setImmediate(()=>controller.abort());throw Object.assign(new Error('https://provider/?key=private-fixture-secret'),{status:502,upstream:{stage:'http',status:503}})}
+ mock.tiles.get=async()=>{await new Promise(r=>setTimeout(r,20));return{body:Buffer.from('pixels'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ await runKoreaPrecache(config,{signal:controller.signal,services:mock})
+ const after=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'))
+ try{const [event]=after.recentErrors();assert.equal(event.upstreamStatus,503);assert.equal(event.kind,'model');assert.equal(event.target,'TG9ENA/bad.b3dm');assert.equal(event.attempt,1);assert.ok(event.retryAt);assert.equal(JSON.stringify(event).includes('private-fixture-secret'),false)}finally{after.close()}
+ const status=JSON.parse(await readFile(join(config.koreaPrecache.directory,'status.json')))
+ assert.equal(status.recentErrors[0].upstreamStatus,503)
+})
+
 test('a raster failure does not pause healthy model downloads',async t=>{
  const config=await parallelFixture(t),store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'));store.add(Array.from({length:3},(_,i)=>({path:`TG9ENA/healthy-${i}.b3dm`,kind:'model',priority:0})));store.close()
  const mock=services([]),controller=new AbortController();let downloaded=0
