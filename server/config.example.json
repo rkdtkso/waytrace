@@ -15,5 +15,5 @@
   "codex": false,
   "koreaPrecache": { "enabled": false, "minFreeBytes": 16106127360 },
   "mapArchive": { "enabled": false, "remote": "gdrive:Waytrace-map-cache-v1", "httpOrigin": "http://127.0.0.1:5208", "packBytes": 134217728, "maxStagingBytes": 536870912, "minFreeBytes": 16106127360 },
-  "minecraftExport": { "enabled": false, "edition": "java", "remote": "gdrive:Waytrace-Minecraft-Korea-1m-v1", "packCacheBytes": 1073741824, "regionsPerPart": 32, "minFreeBytes": 16106127360 }
+  "minecraftExport": { "enabled": false, "edition": "java", "remote": "gdrive:Waytrace-Minecraft-Korea-1m-v1", "packCacheBytes": 1073741824, "regionsPerPart": 32, "minFreeBytes": 16106127360, "roads": { "enabled": false } }
 }

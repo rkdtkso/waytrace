@@ -6,6 +6,16 @@ Java **1.20.1 형식**의 실제 Anvil 월드를 만든다. 좌표계는 EPSG:51
 
 실제 3D Tiles 계층에서 상세 모델을 선택하고 b3dm의 메시·Draco·외벽 텍스처를 블록으로 바꾼다. 외벽 색과 위성사진의 지면 색은 가까운 Minecraft 블록 색으로 변환한다. 자료에 없는 건물이나 창문을 만들어 넣지 않는다. 공급자가 없다고 응답한 모델은 추가하지 않고, 위성사진·지형의 유효한 자료가 없는 칸은 돌로 둔다. 다운로드 실패나 지원하지 않는 형식은 누락으로 처리하지 않고 중단 후 재시도한다.
 
+## 차도·인도·차선
+
+`minecraftExport.roads.enabled: true`를 켜면 [Geofabrik 한국 OSM 추출본](https://download.geofabrik.de/asia/south-korea.html)을 한 번 받아 체크섬을 검증하고 로컬 공간 색인을 만든다. 지역마다 공개 API를 호출하지 않는다. 준비한 원본 PBF·임시 노드 위치 파일은 색인 완료 후 정리한다. Python 환경에 `python -m pip install -r server/minecraft-roads-requirements.txt`로 추가 의존성을 설치하며 `curl`도 필요하다. 원본 다운로드·색인은 최소 디스크 여유 외에 4GiB 이상의 임시 공간을 요구한다.
+
+차도는 어두운 콘크리트, 보도는 밝은 석재, 차선·횡단보도는 흰색, 양방향 중앙선은 노란색으로 구분한다. `width`, `lanes`, `lanes:forward`, `oneway`, `sidewalk`와 별도로 매핑한 보행로를 사용한다. 차선 표시가 없다는 태그는 존중하고, 별도 보행로로 매핑한 인도는 중복 생성하지 않는다. 교차로 내부의 차선은 지우며 점선의 간격은 전역 거리 기준이라 지역 파일 경계에서도 이어진다.
+
+OSM에 폭·차선 수가 없는 도로는 도로 분류에 따른 기본값을 추정한다. 인도 태그나 인도 선형이 없는 곳에 인도를 임의로 추가하지 않는다. 1m 격자이므로 실제 수십 cm 차선의 폭은 과장·단순화된다. 고가도로·터널·높이가 다른 `layer`는 별도의 정확한 고도 없이 지상에 칠하지 않으며, 원본 3D 형상을 유지한다. 이들 구간의 추가 차선 표시는 대상이 아니다. 지면 도로를 먼저 칠한 뒤 실제 건물 모델을 올려 건물이 도로 도색으로 지워지지 않게 한다. 실내 구조는 원본 자료에 없는 한 생성하지 않는다.
+
+출처는 **© OpenStreetMap contributors / ODbL 1.0, Geofabrik**이며, 완성본 `ROADS.txt`와 `manifest.json`에 출처·자료 날짜·체크섬·추정 방식도 함께 남긴다. 도로 자료 준비는 위성·3D 완료와 독립적으로 먼저 실행할 수 있고, 실제 월드 생성은 여전히 전국 지도 및 Drive 검증 완료 후 시작한다. 준비 전에는 `preparing-roads`, 준비가 끝나면 정상적으로 `waiting-for-maps`로 대기한다.
+
 ## 설정과 실행
 
 Linux, Node, rclone과 기존 [Drive 아카이브](DRIVE.md)가 필요하다. Python은 [지형 처리 환경](../server/terrain/README.md)의 `rasterio`, `numpy`, `Pillow`를 사용하며 `groundTerrain.pythonPath`와 준비된 FABDEM `groundTerrain.directory`를 지정한다. Node의 Draco·KTX2 처리는 프로젝트 의존성에 포함된다.
@@ -21,7 +31,8 @@ Linux, Node, rclone과 기존 [Drive 아카이브](DRIVE.md)가 필요하다. Py
     "directory": "/var/lib/waytrace/minecraft-export",
     "packCacheBytes": 1073741824,
     "regionsPerPart": 32,
-    "minFreeBytes": 16106127360
+    "minFreeBytes": 16106127360,
+    "roads": { "enabled": true }
   }
 }
 ```

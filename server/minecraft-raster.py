@@ -105,6 +105,9 @@ def rasterize(request):
         delta = flat_colors[pos, None, :].astype(np.int32) - palette[None, :, :]
         flat_indices[pos] = np.argmin(np.sum(delta * delta, axis=2), axis=1).astype(np.uint8)
     result = np.empty((size, size), dtype=[('height', '<i2'), ('palette', 'u1')])
+    if request.get('roadsDatabase'):
+        from minecraft_roads import paint_roads
+        paint_roads(local_path(request['roadsDatabase']), rx, rz, size, indices, request['palette'])
     result['height'], result['palette'] = heights, indices
     return result.tobytes()
 

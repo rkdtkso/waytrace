@@ -54,6 +54,14 @@ test('map and Minecraft cloud storage cannot overlap',async t=>{
  assert.throws(()=>minecraftOptions({...f.config,minecraftExport:{...f.config.minecraftExport,edition:'bedrock'}}))
 })
 
+test('road recipe updates are allowed while waiting but never silently mixed into an existing world',async t=>{
+ const f=await fixture(t);f.source.lanes.satellite.state='running';await f.save();await mkdir(f.config.minecraftExport.directory)
+ let store=new MinecraftExportStore(join(f.config.minecraftExport.directory,'progress.db'));store.set('fingerprint','older-roadless-recipe');store.close()
+ await runMinecraftExport(f.config,{maxSteps:1,pollMs:1})
+ store=new MinecraftExportStore(join(f.config.minecraftExport.directory,'progress.db'));store.set('started','existing-world');store.set('fingerprint','older-roadless-recipe');store.close()
+ await assert.rejects(runMinecraftExport(f.config,{maxSteps:1,pollMs:1}),/World settings changed/)
+})
+
 test('Korean metre projection agrees with independent GDAL checkpoints and round trips',()=>{
  const samples=[[[127.5,38],[0,0]],[[126.978,37.5665],[-46098.83468784846,47967.919020912144]],[[129.0756,35.1796],[143467.37966457335,311718.0179284923]],[[126.53,33.36],[-90245.29812814272,514197.1889302535]]]
  for(const [point,expected] of samples){const position=projectKorea(...point);for(let i=0;i<2;i++)assert.ok(Math.abs(position[i]-expected[i])<.001);const back=unprojectKorea(...position);for(let i=0;i<2;i++)assert.ok(Math.abs(back[i]-point[i])<1e-7)}

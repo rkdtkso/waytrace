@@ -14,6 +14,7 @@ import { projectKorea,regionBounds,ecefToWorld,identityMatrix,multiplyMatrices,t
 import { minecraftPalette,blockForColor } from './minecraft-palette.mjs'
 import { writeJavaRegion,writeJavaWorld } from './minecraft-world.mjs'
 import { voxelizeB3dm } from './minecraft-model.mjs'
+import { prepareMinecraftRoads,ROAD_SOURCE } from './minecraft-roads.mjs'
 
 const execute=promisify(execFile),WORLD='Waytrace-Korea',GiB=1024**3
 const pause=(ms,signal)=>new Promise(resolve=>{if(signal?.aborted)return resolve();const done=()=>{clearTimeout(timer);signal?.removeEventListener('abort',done);resolve()},timer=setTimeout(done,ms);signal?.addEventListener('abort',done,{once:true})})
@@ -137,7 +138,7 @@ async function buildRegion(config,options,store,reader,region,signal){
   }finally{source.close()}
   const rasterPath=join(options.directory,'surface.bin')
   // The raster process uses an explicit request file so no large data travels in command arguments.
-  const request={regionX:region.rx,regionZ:region.rz,size:512,groundDirectory:config.groundTerrain?.directory,images,palette:minecraftPalette,outputPath:rasterPath}
+  const request={regionX:region.rx,regionZ:region.rz,size:512,groundDirectory:config.groundTerrain?.directory,images,palette:minecraftPalette,outputPath:rasterPath,...(store.get('roads')?{roadsDatabase:store.get('roads').database}:{})}
   const requestPath=join(options.directory,'raster-request.json');await atomicJson(requestPath,request)
   await execute(config.groundTerrain?.pythonPath??'python3',[fileURLToPath(new URL('./minecraft-raster.py',import.meta.url)),requestPath],{signal,timeout:120000,maxBuffer:1024**2})
   const surface=await readFile(rasterPath);if(surface.length!==512*512*3)throw Error('Invalid generated terrain')
@@ -158,7 +159,8 @@ async function buildRegion(config,options,store,reader,region,signal){
 
 async function publishManifest(config,options,store,signal,upload=uploadMinecraftArtifact){
   const path=join(options.directory,'manifest.json'),parts=store.db.prepare("SELECT id,info FROM parts WHERE state IN ('uploaded','published') ORDER BY id").all().map(row=>({name:`parts/part-${String(row.id).padStart(8,'0')}.tar.gz`,...JSON.parse(row.info)}))
-  await atomicJson(path,{version:1,edition:'java',scaleMetersPerBlock:1,projection:'EPSG:5179',world:WORLD,state:store.get('complete')?'complete':'building',bootstrap:store.get('bootstrap'),parts,attribution:'Satellite/3D: VWorld, MOLIT. Ground: FABDEM V1-2, CC BY-NC-SA 4.0. Personal noncommercial use.'})
+  const roads=store.get('roads'),roadInfo=roads?Object.fromEntries(Object.entries(roads).filter(([key])=>key!=='database')):null
+  await atomicJson(path,{version:1,edition:'java',scaleMetersPerBlock:1,projection:'EPSG:5179',world:WORLD,state:store.get('complete')?'complete':'building',bootstrap:store.get('bootstrap'),parts,roads:roadInfo,attribution:'Satellite/3D: VWorld, MOLIT. Ground: FABDEM V1-2, CC BY-NC-SA 4.0. Roads: © OpenStreetMap contributors, ODbL 1.0, Geofabrik extract. Personal noncommercial use.'})
   await upload(config,path,'manifest.json',{signal})
 }
 export async function flushMinecraftParts(config,options,store,signal,force=false,upload=uploadMinecraftArtifact){
@@ -197,6 +199,7 @@ async function bootstrap(config,options,store,signal){
   const base=join(options.directory,'bootstrap'),world=join(base,WORLD),[x,z]=projectKorea(126.978,37.5665)
   await mkdir(world,{recursive:true,mode:0o700});await writeJavaWorld(world,{name:'Waytrace Korea 1m',spawn:[Math.round(x),160,Math.round(z)],minY:-64,height:2096})
   await writeFile(join(world,'README.txt'),'Waytrace Korea — Java Edition. One block is one projected metre (EPSG:5179).\nExtract world.tar.gz and ALL parts/*.tar.gz into the same folder, then move Waytrace-Korea into Minecraft saves. manifest.json must say complete before the nationwide world is finished.\nOriginal 3D models determine building shape and wall colours; unavailable models are not invented. Missing imagery/terrain uses stone.\nTerrain: FABDEM V1-2, https://doi.org/10.5523/bris.s5hqmjcdj8yo2ibzi9b4ew3sn — CC BY-NC-SA 4.0. Personal noncommercial use.\nSatellite/3D: VWorld (MOLIT), https://www.vworld.kr/.\n',{mode:0o600})
+  if(store.get('roads'))await writeFile(join(world,'ROADS.txt'),'Road layout: © OpenStreetMap contributors, ODbL 1.0. https://www.openstreetmap.org/copyright\nSource: Geofabrik South Korea extract, '+ROAD_SOURCE+'\nCarriageways, mapped sidewalks, crossings and lane separators are approximated at 1m. Missing widths/lane counts are estimated. Bridge/tunnel markings without reliable heights are left to original 3D geometry.\n',{mode:0o600})
   const path=join(options.directory,'world.tar.gz');await execute('tar',['--sort=name','--mtime=@0','--owner=0','--group=0','--numeric-owner','-czf',path,'-C',base,WORLD],{signal,timeout:60000,maxBuffer:1024**2})
   const info=await uploadMinecraftArtifact(config,path,'world.tar.gz',{signal});store.set('bootstrap',info)
   await publishManifest(config,options,store,signal);await rm(base,{recursive:true,force:true});await rm(path,{force:true})
@@ -207,16 +210,17 @@ export async function runMinecraftExport(config,{signal,maxSteps=Infinity,pollMs
   await mkdir(options.directory,{recursive:true,mode:0o700})
   const statusPath=join(options.directory,'status.json'),store=new MinecraftExportStore(join(options.directory,'progress.db'))
   let reader,steps=0
-  const publish=async(state,extra={})=>atomicJson(statusPath,{state,edition:'java',scaleMetersPerBlock:1,regions:store.get('regions',0),uploadedParts:store.get('uploadedParts',0),...extra,updatedAt:new Date().toISOString()})
+  const publish=async(state,extra={})=>atomicJson(statusPath,{state,edition:'java',scaleMetersPerBlock:1,regions:store.get('regions',0),uploadedParts:store.get('uploadedParts',0),roads:store.get('roads')?{prepared:true,ways:store.get('roads').ways,preparedAt:store.get('roads').preparedAt}:null,...extra,updatedAt:new Date().toISOString()})
   try{
     if(store.get('finalPublished')){await publish('complete');return}
     store.set('sourceDirectory',config.koreaPrecache?.directory??join(dirname(config.databasePath),'korea-precache'))
-    const fingerprint=createHash('sha256').update(JSON.stringify({remote:options.remote,version:1,height:2096,projection:'EPSG:5179',palette:minecraftPalette})).digest('hex')
-    if(store.get('fingerprint',fingerprint)!==fingerprint)throw Error('World settings changed; a new output folder is required')
+    const fingerprint=createHash('sha256').update(JSON.stringify({remote:options.remote,version:2,height:2096,projection:'EPSG:5179',palette:minecraftPalette,roads:options.roads?.enabled===true?ROAD_SOURCE:null})).digest('hex')
+    if(store.get('fingerprint',fingerprint)!==fingerprint&&store.get('started'))throw Error('World settings changed; a new output folder is required')
     store.set('fingerprint',fingerprint)
     const boundary=JSON.parse(await readFile(new URL('./data/korea-preload-boundary.geojson',import.meta.url))),mask=createKoreaMask(boundary)
     while(!signal?.aborted&&steps++<maxSteps){
       try{
+        if(options.roads?.enabled===true&&!store.get('roads')){await publish('preparing-roads');store.set('roads',await prepareMinecraftRoads(config,options,{signal}))}
         if(!store.get('started')){const ready=await minecraftReadiness(config);if(!ready.ready){await publish('waiting-for-maps',{reason:ready.reason});await pause(pollMs,signal);continue}store.set('started',new Date().toISOString())}
         const disk=await statfs(options.directory)
         const space=disk.bavail*disk.bsize>=options.minFreeBytes+512*1024**2
