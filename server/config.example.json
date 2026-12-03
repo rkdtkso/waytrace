@@ -13,5 +13,6 @@
   "usedRailLines": [],
   "opensky": { "clientId": "", "clientSecret": "" },
   "codex": false,
-  "koreaPrecache": { "enabled": false, "minFreeBytes": 16106127360 }
+  "koreaPrecache": { "enabled": false, "minFreeBytes": 16106127360 },
+  "mapArchive": { "enabled": false, "remote": "gdrive:Waytrace-map-cache-v1", "httpOrigin": "http://127.0.0.1:5208", "packBytes": 134217728, "maxStagingBytes": 536870912, "minFreeBytes": 16106127360 }
 }

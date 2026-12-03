@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { HttpError } from './store-errors.mjs'
 import { pruneCachedFiles } from './cache-budget.mjs'
+import { withCacheLock } from './cache-lock.mjs'
 
 const DAY = 86400000
 const PROVIDERS = {
@@ -88,7 +89,7 @@ function freshness(headers, now) {
 }
 
 /** Authenticated online tile cache, with foreground requests ahead of a bounded warm-up queue. */
-export function createMapTileCache({ directory = null, fetchImpl = fetch, vworldFetch, groundTransform = async (_tile, body) => body, groundVersion = 'mapterhorn-v1', now = Date.now, maxBytes = 512 * 1024 * 1024, memoryLimit = 64 * 1024 * 1024, concurrency = 8 } = {}) {
+export function createMapTileCache({ directory = null, fetchImpl = fetch, vworldFetch, groundTransform = async (_tile, body) => body, groundVersion = 'mapterhorn-v1', now = Date.now, maxBytes = 512 * 1024 * 1024, memoryLimit = 64 * 1024 * 1024, concurrency = 8, archive = null } = {}) {
   const memory = new Map(), pending = new Map(), foreground = [], background = [], warmQueue = [], warmKeys = new Set()
   const controller = new AbortController()
   let active = 0, warming = 0, closed = false, trimPromise = null, bytesSinceTrim = 32 * 1024 * 1024, memoryBytes = 0, lastViewWarm = -Infinity, prunedAt = -Infinity
@@ -101,12 +102,18 @@ export function createMapTileCache({ directory = null, fetchImpl = fetch, vworld
   ensureDirectory.catch(() => {})
   const remember = (key, value) => {
     forgetMemory(key); memory.set(key, value); memoryBytes += value.body.length
+    if(archive?.touch)void archive.touch('raster',key).catch(()=>{})
     while (memory.size > 512 || memoryBytes > memoryLimit) forgetMemory(memory.keys().next().value)
   }
   function forgetMemory(key) { memoryBytes -= memory.get(key)?.body.length ?? 0; memory.delete(key) }
   async function forget(key) {
     forgetMemory(key)
-    if (directory) await Promise.all([rm(paths(key).body, { force: true }), rm(paths(key).meta, { force: true })]).catch(() => {})
+    const invalidate = async () => {
+      if (directory) await Promise.all([rm(paths(key).body, { force: true }), rm(paths(key).meta, { force: true })])
+      if (archive) await Promise.resolve().then(() => archive.forget('raster', key)).catch(() => {})
+    }
+    if (directory) { await ensureDirectory; await withCacheLock(directory, key, invalidate) }
+    else await invalidate()
   }
   const pump = () => {
     while (!closed && active < concurrency && (foreground.length || background.length)) {
@@ -127,31 +134,43 @@ export function createMapTileCache({ directory = null, fetchImpl = fetch, vworld
       return { ...meta, body }
     } catch { return null }
   }
+  async function archiveRead(key) {
+    if (!archive) return null
+    try {
+      const value = await archive.read('raster', key)
+      if (!value || !Buffer.isBuffer(value.body) || value.body.length !== value.size || !Number.isFinite(value.expires) || !value.cacheable) return null
+      await persist(key, value, true)
+      return value
+    } catch { return null }
+  }
   async function prune() {
     if (!directory || trimPromise) return trimPromise
     prunedAt = now()
     trimPromise = (async () => {
       await ensureDirectory
-      await pruneCachedFiles({ directory, extension: '.tile', maxBytes, evicted: forgetMemory, closed: () => closed })
+      await pruneCachedFiles({ directory, extension: '.tile', maxBytes, evicted: forgetMemory, closed: () => closed, ...(archive ? { canEvict: (key, meta) => meta.etag ? archive.canEvict('raster', key, meta.etag, meta) : false } : {}) })
     })().finally(() => { trimPromise = null })
     return trimPromise
   }
-  async function persist(key, value) {
-    if (!directory || closed || value.expires <= now()) return
+  async function persist(key, value, restored = false) {
+    if (!directory || closed || (!restored && value.expires <= now())) return
     try {
       await ensureDirectory
       if (closed) return
-      const file = paths(key), suffix = `.tmp-${randomUUID()}`
-      const { body, ...meta } = value
-      await writeFile(file.body + suffix, body, { mode: 0o600 }); await rename(file.body + suffix, file.body)
-      await writeFile(file.meta + suffix, JSON.stringify(meta), { mode: 0o600 }); await rename(file.meta + suffix, file.meta)
-      bytesSinceTrim += body.length
+      await withCacheLock(directory, key, async () => {
+        const file = paths(key), suffix = `.tmp-${randomUUID()}`
+        const { body, ...meta } = value
+        await writeFile(file.body + suffix, body, { mode: 0o600 }); await rename(file.body + suffix, file.body)
+        await writeFile(file.meta + suffix, JSON.stringify(meta), { mode: 0o600 }); await rename(file.meta + suffix, file.meta)
+        if (archive && !restored) await Promise.resolve().then(() => archive.note('raster', key, meta.etag, '', meta.size, meta)).catch(() => {})
+      })
+      bytesSinceTrim += value.body.length
       if (bytesSinceTrim >= 32 * 1024 * 1024 && now() - prunedAt >= 300000) { bytesSinceTrim = 0; void prune().catch(() => {}) }
     } catch { /* Disk caching is optional; valid upstream pixels can still be served. */ }
   }
   async function load(tile, known) {
     const { provider, z, x, y } = tile, key = keyFor(tile)
-    const cached = memory.get(key) ?? known ?? await diskRead(key)
+    const cached = memory.get(key) ?? (known !== undefined ? known : await diskRead(key) ?? await archiveRead(key))
     if (cached && cached.expires > now()) { stats.hits++; remember(key, cached); return { ...cached, cache: 'HIT' } }
     stats.misses++
     let upstream
@@ -211,7 +230,7 @@ export function createMapTileCache({ directory = null, fetchImpl = fetch, vworld
     if (!pending.has(key)) {
       const entry = { priority, promise: null }
       entry.promise = Promise.resolve().then(async () => {
-        const cached = memory.get(key) ?? await diskRead(key)
+        const cached = memory.get(key) ?? await diskRead(key) ?? await archiveRead(key)
         if (closed) throw new HttpError(503, '지도 연결이 종료되었습니다.')
         // A cache hit must never wait behind slow upstream downloads.
         if (cached && cached.expires > now()) { stats.hits++; remember(key, cached); return { ...cached, cache: 'HIT' } }

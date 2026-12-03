@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { networkInterfaces } from 'node:os'
 import { createMapTileCache } from './map-tiles.mjs'
 import { createVworldSource } from './vworld.mjs'
+import { createMapArchive } from './map-archive.mjs'
 import { createGroundTerrain } from './ground-terrain.mjs'
 import { createKoreaMask, nextKoreaTile, koreaModelLinks } from './korea-precache-plan.mjs'
 import { KoreaPrecacheStore } from './korea-precache-store.mjs'
@@ -48,24 +49,26 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   const store = new KoreaPrecacheStore(join(directory, 'progress.db'))
   const boundary = JSON.parse(await readFile(new URL('./data/korea-preload-boundary.geojson', import.meta.url)))
   const mask = createKoreaMask(boundary)
-  const source = services.source ?? createVworldSource({ config: { ...config, vworld: { ...config.vworld, cache: { ...config.vworld?.cache, memoryLimit: 32 * MiB } } } })
-  if (!source.imageryEnabled) { store.close(); source.close(); throw Error('VWorld satellite imagery must be configured before pre-caching.') }
+  const archive = createMapArchive(config)
+  const source = services.source ?? createVworldSource({ archive, config: { ...config, vworld: { ...config.vworld, cache: { ...config.vworld?.cache, memoryLimit: 32 * MiB } } } })
+  if (!source.imageryEnabled) { store.close(); source.close(); archive?.close(); throw Error('VWorld satellite imagery must be configured before pre-caching.') }
   const ground = services.ground ?? createGroundTerrain(config.groundTerrain)
   const tileDir = config.mapTileCache?.directory ?? join(dirname(config.databasePath), 'map-tiles')
   const modelDir = config.vworld?.cache?.directory ?? join(dirname(config.databasePath), 'vworld-3d')
-  const tiles = services.tiles ?? createMapTileCache({ directory: tileDir, maxBytes: config.mapTileCache?.maxBytes, memoryLimit: 8 * MiB, vworldFetch: source.imagery, groundTransform: ground.transform, groundVersion: ground.version, concurrency: 1 })
+  const tiles = services.tiles ?? createMapTileCache({ archive, directory: tileDir, maxBytes: config.mapTileCache?.maxBytes, memoryLimit: 8 * MiB, vworldFetch: source.imagery, groundTransform: ground.transform, groundVersion: ground.version, concurrency: 1 })
   const limits = { satellite: config.mapTileCache?.maxBytes ?? 512 * MiB, models: config.vworld?.cache?.maxBytes ?? 512 * MiB }
   const used = { satellite: 0, models: 0 }, growth = { satellite: 0, models: 0 }
   const counters = store.get('counters', { satellite: 0, ground: 0, models: 0, metadata: 0, hits: 0, missing: 0, unstorable: 0, errors: 0, downloadedBytes: 0 })
   const lanes = { satellite: { state: 'starting' }, models: { state: 'starting' } }
-  let closed = false, steps = 0, retryAt = 0, inventoryAt = 0, inventory = null, statusAt = 0, publishing = null, preferModel = false
+  let closed = false, steps = 0, retryAt = 0, inventoryAt = 0, inventory = null, markerCheckedAt = 0, statusAt = 0, publishing = null, preferModel = false
   const stop = () => { closed = true; source.close(); tiles.close(); ground.close() }
   signal?.addEventListener('abort', stop, { once: true })
   store.add([{ path: 'TG9ENA.json', kind: 'metadata', priority: -1 }])
   async function measure() {
     if (inventory) return inventory
+    const startedAt = Date.now()
     inventory = Promise.all([cacheDiskBytes(tileDir), cacheDiskBytes(modelDir)]).then(([a, b]) => {
-      used.satellite = a; used.models = b; growth.satellite = 0; growth.models = 0; inventoryAt = Date.now()
+      used.satellite = a; used.models = b; growth.satellite = 0; growth.models = 0; inventoryAt = startedAt
     }).finally(() => { inventory = null })
     return inventory
   }
@@ -80,6 +83,10 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   }
   async function ready(kind) {
     if (closed || signal?.aborted || steps >= maxSteps) return false
+    if (archive && Date.now() - markerCheckedAt >= 5000) {
+      markerCheckedAt = Date.now()
+      try { if ((await stat(join(archive.options.directory, 'evicted'))).mtimeMs > inventoryAt) await measure() } catch (error) { if (error.code !== 'ENOENT') throw error }
+    }
     if (Date.now() - inventoryAt > 300000 || growth.satellite + growth.models > 256 * MiB) await measure()
     const disk = await statfs(directory)
     const reason = cachePauseReason({ used: used[kind] + growth[kind], limit: limits[kind], freeBytes: disk.bavail * disk.bsize,
@@ -148,7 +155,7 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     await measure(); await publish(true)
     await Promise.all([lane('satellite', satelliteStep), lane('models', modelStep)])
   } finally {
-    stop(); await source.drain(); await tiles.drain(); await publishing
+    stop(); await source.drain(); await tiles.drain(); archive?.close(); await publishing
     if (signal?.aborted) for (const lane of Object.values(lanes)) lane.state = 'stopped'
     store.set('counters', counters); await measure(); await publish(true); store.close()
     signal?.removeEventListener('abort', stop)

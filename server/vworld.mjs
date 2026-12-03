@@ -3,6 +3,7 @@ import { gunzipSync, brotliDecompressSync, inflateSync } from 'node:zlib'
 import { HttpError } from './store-errors.mjs'
 import { createVworldServices } from './vworld-services.mjs'
 import { createVworldAssetCache } from './vworld-cache.mjs'
+import { createMapArchive } from './map-archive.mjs'
 import { createVworldPreloader } from './vworld-preload.mjs'
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -110,7 +111,7 @@ export function selectVworldRegions(regions, bounds, zoom, focus) {
 }
 
 /** Authenticated, fixed-provider relay with private, bounded model caching. */
-export function createVworldSource({ config, downloadImpl = download }) {
+export function createVworldSource({ config, downloadImpl = download, archive: providedArchive }) {
   const options = config.vworld || {}, key = options.apiKey
   const enabled = options.enabled !== false && typeof key === 'string' && UUID.test(key)
   const controller = new AbortController()
@@ -123,9 +124,11 @@ export function createVworldSource({ config, downloadImpl = download }) {
       agent = new SocksProxyAgent(proxy, { keepAlive: true, timeout: 25000, maxSockets: 8, maxTotalSockets: 8, maxFreeSockets: 2 })
     } catch { throw new HttpError(503, '브이월드 프록시 설정을 확인해 주세요. socks5h:// 형식이 필요합니다.') }
   }
+  const ownsArchive = providedArchive === undefined
+  const archive = ownsArchive ? createMapArchive(config) : providedArchive
   const transport = { localAddress: agent ? undefined : options.sourceAddress, ...(agent ? { agent } : {}), origin: config.origin, signal: controller.signal }
   const foreground = [], background = []
-  const cache = createVworldAssetCache({ directory: enabled ? options.cache?.directory ?? (config.databasePath ? join(dirname(config.databasePath), 'vworld-3d') : null) : null, maxBytes: options.cache?.maxBytes, memoryLimit: options.cache?.memoryLimit })
+  const cache = createVworldAssetCache({ archive, directory: enabled ? options.cache?.directory ?? (config.databasePath ? join(dirname(config.databasePath), 'vworld-3d') : null) : null, maxBytes: options.cache?.maxBytes, memoryLimit: options.cache?.memoryLimit })
   let active = 0, activeWarm = 0, closed = false, catalogPromise = null, catalogUntil = 0
   const pump = () => {
     while (!closed && active < 8 && (foreground.length || (background.length && activeWarm < 2))) {
@@ -195,6 +198,6 @@ export function createVworldSource({ config, downloadImpl = download }) {
     warm: (center, zoom, bounds) => enabled && options.preload !== false ? preloader.warm(center, zoom, bounds) : 0,
     drain: async () => { await preloader.drain(); await cache.drain() },
     stats: () => ({ cache: cache.stats(), preload: preloader.stats() }),
-    close() { closed = true; controller.abort(); agent?.destroy(); preloader.close(); cache.close(); for (const task of [...foreground.splice(0), ...background.splice(0)]) task.reject(new HttpError(503, '3D 연결이 종료되었습니다.')) },
+    close() { closed = true; controller.abort(); agent?.destroy(); preloader.close(); cache.close(); if (ownsArchive) archive?.close(); for (const task of [...foreground.splice(0), ...background.splice(0)]) task.reject(new HttpError(503, '3D 연결이 종료되었습니다.')) },
   }
 }

@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks'
 import { createMapTileCache, mapTilePlan, recordMapCenters } from './map-tiles.mjs'
 import { createGroundTerrain } from './ground-terrain.mjs'
 import { createVworldSource } from './vworld.mjs'
+import { createMapArchive } from './map-archive.mjs'
 
 process.umask(0o077)
 const configPath = process.env.WAYTRACE_CONFIG || `${process.env.HOME}/.config/waytrace/server.json`
@@ -14,8 +15,9 @@ const database = new DatabaseSync(config.databasePath, { readOnly: true })
 const days = JSON.parse(database.prepare('SELECT days FROM timeline WHERE id=1').get()?.days || '[]')
 database.close()
 const ground = createGroundTerrain(config.groundTerrain)
-const vworld = createVworldSource({ config })
-const cache = createMapTileCache({ directory: options.directory ?? join(dirname(config.databasePath), 'map-tiles'), maxBytes: options.maxBytes ?? 512 * 1024 * 1024, memoryLimit: options.memoryLimit, groundTransform: ground.transform, groundVersion: ground.version, vworldFetch: vworld.imagery })
+const archive = createMapArchive(config)
+const vworld = createVworldSource({ config, archive })
+const cache = createMapTileCache({ archive, directory: options.directory ?? join(dirname(config.databasePath), 'map-tiles'), maxBytes: options.maxBytes ?? 512 * 1024 * 1024, memoryLimit: options.memoryLimit, groundTransform: ground.transform, groundVersion: ground.version, vworldFetch: vworld.imagery })
 const imagery = options.esriEnabled !== false ? 'imagery' : vworld.imageryEnabled ? 'vworld' : null
 const started = performance.now()
 try {
@@ -34,4 +36,4 @@ try {
   }
   console.log(JSON.stringify({ preloaded: queued, ...stats, elapsedMs: Math.round(performance.now() - started), cachedReadMs, modelsPreloaded: vworld.stats().preload.assets }))
   if (queued && !stats.hits && !stats.downloads && !stats.revalidated) process.exitCode = 1
-} finally { cache.close(); ground.close(); vworld.close() }
+} finally { cache.close(); ground.close(); vworld.close(); archive?.close() }

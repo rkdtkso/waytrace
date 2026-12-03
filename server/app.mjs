@@ -13,6 +13,7 @@ import { createRailRouter } from './rail-routing.mjs'
 import { dirname, join } from 'node:path'
 import { createMapTileCache, mapTilePlan, recordMapCenters } from './map-tiles.mjs'
 import { createVworldSource } from './vworld.mjs'
+import { createMapArchive } from './map-archive.mjs'
 import { vworldImageryCoverage } from './vworld-services.mjs'
 import { createMapActivity } from './map-activity.mjs'
 import { createGroundTerrain } from './ground-terrain.mjs'
@@ -39,8 +40,9 @@ export function createApiServer({ config, store, fetchImpl = fetch, verify = pas
   const mapOptions = config.mapTileCache || {}
   const mapActivity = createMapActivity(config.koreaPrecache?.enabled === true ? config.koreaPrecache.directory ?? join(dirname(config.databasePath), 'korea-precache') : null)
   const ground = createGroundTerrain(config.groundTerrain)
-  const vworld = createVworldSource({ config, downloadImpl: vworldDownload })
-  const mapTiles = createMapTileCache({ directory: mapOptions.directory ?? (config.databasePath ? join(dirname(config.databasePath), 'map-tiles') : null), fetchImpl, vworldFetch: vworld.imagery, groundTransform: ground.transform, groundVersion: ground.version, maxBytes: mapOptions.maxBytes ?? 512 * 1024 * 1024, memoryLimit: mapOptions.memoryLimit ?? 64 * 1024 * 1024 })
+  const archive = createMapArchive(config)
+  const vworld = createVworldSource({ config, archive, downloadImpl: vworldDownload })
+  const mapTiles = createMapTileCache({ archive, directory: mapOptions.directory ?? (config.databasePath ? join(dirname(config.databasePath), 'map-tiles') : null), fetchImpl, vworldFetch: vworld.imagery, groundTransform: ground.transform, groundVersion: ground.version, maxBytes: mapOptions.maxBytes ?? 512 * 1024 * 1024, memoryLimit: mapOptions.memoryLimit ?? 64 * 1024 * 1024 })
   const warmMaps = Boolean(config.databasePath) && mapOptions.preload !== false
   const esriEnabled = mapOptions.esriEnabled !== false
   const warmImagery = esriEnabled ? 'imagery' : vworld.imageryEnabled ? 'vworld' : null
@@ -103,6 +105,7 @@ export function createApiServer({ config, store, fetchImpl = fetch, verify = pas
         return
       }
       if (!authenticated(store, request)) throw new HttpError(401, '로그인이 필요합니다.')
+      if (url.pathname === '/api/map/archive/status' && request.method === 'GET') { json(200, archive ? await archive.status() : { enabled: false }); return }
       if (url.pathname === '/api/map/vworld/config' && request.method === 'GET') { json(200, { enabled: vworld.enabled, ...(vworld.searchEnabled ? { search: true } : {}), ...(vworld.imageryEnabled ? { imagery: true } : {}) }); return }
       if (url.pathname === '/api/map/search' && request.method === 'GET') { json(200, { places: await vworld.search(url.searchParams.get('q')) }); return }
       if (url.pathname === '/api/map/vworld/tilesets' && request.method === 'GET') {
@@ -230,7 +233,7 @@ export function createApiServer({ config, store, fetchImpl = fetch, verify = pas
       json(error instanceof HttpError ? error.status : 503, { error: error instanceof HttpError ? error.message : '서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.', ...(error instanceof HttpError && error.code ? { code: error.code } : {}) })
     }
   })
-  server.on('close', () => { mapTiles.close(); ground.close(); vworld.close() })
+  server.on('close', () => { mapTiles.close(); ground.close(); vworld.close(); archive?.close() })
   if (warmMaps) server.once('listening', () => { const days = store.snapshot().days; warmTiles(days); warm3d(days) })
   return server
 }

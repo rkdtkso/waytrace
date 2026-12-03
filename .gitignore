@@ -39,3 +39,6 @@ private/
 *.tile
 *.asset
 *.gpx
+*.pack
+map-archive/
+rclone.conf

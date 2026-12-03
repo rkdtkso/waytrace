@@ -1,0 +1,23 @@
+[Unit]
+Description=Waytrace verified Drive map archive
+After=network-online.target waytrace-archive-http.service
+Wants=network-online.target waytrace-archive-http.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/waytrace
+ExecStart=/usr/bin/flock -n %t/waytrace-archive.lock /usr/bin/node %h/waytrace/server/archive-worker.mjs run
+Environment=NODE_ENV=production
+Environment=WAYTRACE_CONFIG=%h/.config/waytrace/server.json
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=35
+UMask=0077
+NoNewPrivileges=true
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

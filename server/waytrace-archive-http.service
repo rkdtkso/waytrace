@@ -1,0 +1,21 @@
+[Unit]
+Description=Waytrace private Drive range reader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/waytrace
+ExecStart=/usr/bin/node %h/waytrace/server/archive-worker.mjs serve
+Environment=NODE_ENV=production
+Environment=WAYTRACE_CONFIG=%h/.config/waytrace/server.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+Nice=5
+MemoryMax=384M
+
+[Install]
+WantedBy=default.target

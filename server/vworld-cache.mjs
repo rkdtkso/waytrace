@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { HttpError } from './store-errors.mjs'
 import { pruneCachedFiles } from './cache-budget.mjs'
+import { withCacheLock } from './cache-lock.mjs'
 
 const DAY = 86400000
 function staleWindow(headers = {}) {
@@ -24,7 +25,7 @@ function policy(headers, path, now) {
 }
 
 /** Private, bounded 3D asset cache. Keys are path hashes and never contain API credentials. */
-export function createVworldAssetCache({ directory = null, maxBytes = 512 * 1024 * 1024, memoryLimit = 32 * 1024 * 1024, now = Date.now } = {}) {
+export function createVworldAssetCache({ directory = null, maxBytes = 512 * 1024 * 1024, memoryLimit = 32 * 1024 * 1024, now = Date.now, archive = null } = {}) {
   const memory = new Map(), pending = new Map(), refreshing = new Map(), refreshAfter = new Map()
   const entryLimit = Math.min(1024, Math.max(128, Math.floor(memoryLimit / (256 * 1024))))
   let memoryBytes = 0, written = 0, closed = false, pruning = null, prunedAt = -Infinity
@@ -37,6 +38,7 @@ export function createVworldAssetCache({ directory = null, maxBytes = 512 * 1024
     forgetMemory(id)
     if (asset.body.length > memoryLimit || closed) return
     memory.set(id, asset); memoryBytes += asset.body.length
+    if(archive?.touch)void archive.touch('models',id).catch(()=>{})
     while (memoryBytes > memoryLimit || memory.size > entryLimit) forgetMemory(memory.keys().next().value)
   }
   async function read(id) {
@@ -50,7 +52,21 @@ export function createVworldAssetCache({ directory = null, maxBytes = 512 * 1024
   }
   async function forget(id) {
     forgetMemory(id)
-    if (directory) await Promise.all([rm(files(id).body, { force: true }), rm(files(id).meta, { force: true })]).catch(() => {})
+    const invalidate = async () => {
+      if (directory) await Promise.all([rm(files(id).body, { force: true }), rm(files(id).meta, { force: true })])
+      if (archive) await Promise.resolve().then(() => archive.forget('models', id)).catch(() => {})
+    }
+    if (directory) { await ready; await withCacheLock(directory, id, invalidate) }
+    else await invalidate()
+  }
+  async function archiveRead(id) {
+    if (!archive) return null
+    try {
+      const asset = await archive.read('models', id)
+      if (!asset || !Buffer.isBuffer(asset.body) || asset.body.length !== asset.size || asset.size > 64 * 1024 * 1024 || !Number.isFinite(asset.expires) || !asset.cacheable) return null
+      await persist(id, asset, true)
+      return asset
+    } catch { return null }
   }
   async function prune() {
     if (!directory || closed) return
@@ -58,19 +74,22 @@ export function createVworldAssetCache({ directory = null, maxBytes = 512 * 1024
     prunedAt = now()
     pruning = (async () => {
       await ready
-      await pruneCachedFiles({ directory, extension: '.asset', maxBytes, evicted: forgetMemory, closed: () => closed })
+      await pruneCachedFiles({ directory, extension: '.asset', maxBytes, evicted: forgetMemory, closed: () => closed, ...(archive ? { canEvict: (id, meta) => meta.etag ? archive.canEvict('models', id, meta.etag, meta) : false } : {}) })
     })().finally(() => { pruning = null })
     return pruning
   }
-  async function persist(id, asset) {
+  async function persist(id, asset, restored = false) {
     if (!directory || closed) return
     try {
       await ready
       if (closed) return
-      const f = files(id), suffix = `.tmp-${randomUUID()}`, { body, ...meta } = asset
-      await writeFile(f.body + suffix, body, { mode: 0o600 }); await rename(f.body + suffix, f.body)
-      await writeFile(f.meta + suffix, JSON.stringify(meta), { mode: 0o600 }); await rename(f.meta + suffix, f.meta)
-      written += body.length
+      await withCacheLock(directory, id, async () => {
+        const f = files(id), suffix = `.tmp-${randomUUID()}`, { body, ...meta } = asset
+        await writeFile(f.body + suffix, body, { mode: 0o600 }); await rename(f.body + suffix, f.body)
+        await writeFile(f.meta + suffix, JSON.stringify(meta), { mode: 0o600 }); await rename(f.meta + suffix, f.meta)
+        if (archive && !restored) await Promise.resolve().then(() => archive.note('models', id, meta.etag, id.slice(0, 2), meta.size, meta)).catch(() => {})
+      })
+      written += asset.body.length
       if (written >= Math.min(32 * 1024 * 1024, maxBytes) && now() - prunedAt >= 300000) { written = 0; void prune().catch(() => {}) }
     } catch { /* A disk failure must not prevent valid models from being displayed. */ }
   }
@@ -97,7 +116,7 @@ export function createVworldAssetCache({ directory = null, maxBytes = 512 * 1024
     }
   }
   async function load(id, path, loader) {
-    const cached = memory.get(id) ?? await read(id)
+    const cached = memory.get(id) ?? await read(id) ?? await archiveRead(id)
     if (closed) throw new HttpError(503, '3D 연결이 종료되었습니다.')
     if (cached && cached.expires > now()) { counters.hits++; remember(id, cached); return { ...cached, cache: 'HIT' } }
     counters.misses++

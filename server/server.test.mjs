@@ -53,6 +53,8 @@ test('private endpoints reject guests, enforce origin and revoke sessions on log
   const payload = await response.text()
   assert(!payload.includes(f.config.tagoKey) && !payload.includes(f.config.opensky.clientSecret))
   assert.equal((await f.request('/api/timeline', { cookie })).status, 200)
+  assert.equal((await f.request('/api/map/archive/status')).status, 401)
+  assert.deepEqual(await (await f.request('/api/map/archive/status',{cookie})).json(),{enabled:false})
   assert.equal((await f.request('/api/session', { cookie, method: 'DELETE' })).status, 200)
   assert.equal((await f.request('/api/timeline', { cookie })).status, 401)
 })
