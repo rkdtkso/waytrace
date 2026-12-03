@@ -220,7 +220,6 @@ export async function runMinecraftExport(config,{signal,maxSteps=Infinity,pollMs
     const boundary=JSON.parse(await readFile(new URL('./data/korea-preload-boundary.geojson',import.meta.url))),mask=createKoreaMask(boundary)
     while(!signal?.aborted&&steps++<maxSteps){
       try{
-        if(options.roads?.enabled===true&&!store.get('roads')){await publish('preparing-roads');store.set('roads',await prepareMinecraftRoads(config,options,{signal}))}
         if(!store.get('started')){const ready=await minecraftReadiness(config);if(!ready.ready){await publish('waiting-for-maps',{reason:ready.reason});await pause(pollMs,signal);continue}store.set('started',new Date().toISOString())}
         const disk=await statfs(options.directory)
         const space=disk.bavail*disk.bsize>=options.minFreeBytes+512*1024**2
@@ -228,6 +227,7 @@ export async function runMinecraftExport(config,{signal,maxSteps=Infinity,pollMs
         await flushMinecraftParts(config,options,store,signal,!space)
         const after=await statfs(options.directory)
         if(after.bavail*after.bsize<options.minFreeBytes+512*1024**2){await publish('disk-reserve');await pause(pollMs,signal);continue}
+        if(options.roads?.enabled===true&&!store.get('roads')){await publish('preparing-roads');store.set('roads',await prepareMinecraftRoads(config,options,{signal}))}
         if(!reader){reader=new MinecraftArchive(config,join(options.directory,'map-packs'),{maxBytes:options.packCacheBytes,minFreeBytes:options.minFreeBytes,signal});await reader.prepare()}
         await publish('indexing-models');await prepareMinecraftModelIndex(store,reader,signal)
         if(signal?.aborted)break

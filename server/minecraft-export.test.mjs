@@ -40,11 +40,13 @@ test('national completion and cloud verification are both required before Minecr
 
 test('a queued export persists a waiting status and does not open timeline data or make artifacts',async t=>{
  const f=await fixture(t);f.source.lanes.models.state='running';await f.save()
+ f.config.minecraftExport.roads={enabled:true}
  await runMinecraftExport(f.config,{maxSteps:1,pollMs:1})
  const status=JSON.parse(await readFile(join(f.config.minecraftExport.directory,'status.json'),'utf8'))
  assert.equal(status.state,'waiting-for-maps');assert.equal(status.reason,'waiting-for-national-cache');assert.equal(status.regions,0)
  await assert.rejects(readFile(f.config.databasePath),{code:'ENOENT'})
  await assert.rejects(readFile(join(f.config.minecraftExport.directory,'world.tar.gz')),{code:'ENOENT'})
+ await assert.rejects(readFile(join(f.config.minecraftExport.directory,'roads','source.json')),{code:'ENOENT'})
 })
 
 test('map and Minecraft cloud storage cannot overlap',async t=>{
