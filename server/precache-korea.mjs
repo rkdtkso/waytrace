@@ -28,6 +28,10 @@ export async function cacheDiskBytes(directory) {
   return bytes
 }
 export function precacheDirectory(config) { return config.koreaPrecache?.directory ?? join(dirname(config.databasePath), 'korea-precache') }
+export function vworldRouteReady(vworld = {}, interfaces) {
+  if (typeof vworld.proxyUrl === 'string' && vworld.proxyUrl.trim()) return true
+  return !vworld.sourceAddress || Object.values(interfaces ?? networkInterfaces()).flat().some(info => info?.address === vworld.sourceAddress)
+}
 export function cachePauseReason({ used, limit, freeBytes, minFreeBytes, active, retryAt = 0, hasRoute = true, now = Date.now() }) {
   if (freeBytes < minFreeBytes) return 'disk-reserve'
   if (used >= limit - Math.max(128 * MiB, limit * .05)) return 'cache-budget'
@@ -78,10 +82,9 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     if (closed || signal?.aborted || steps >= maxSteps) return false
     if (Date.now() - inventoryAt > 300000 || growth.satellite + growth.models > 256 * MiB) await measure()
     const disk = await statfs(directory)
-    const address = config.vworld?.sourceAddress
     const reason = cachePauseReason({ used: used[kind] + growth[kind], limit: limits[kind], freeBytes: disk.bavail * disk.bsize,
       minFreeBytes: options.minFreeBytes ?? 15 * GiB, active: await mapRecentlyActive(directory), retryAt,
-      hasRoute: !address || Object.values(networkInterfaces()).flat().some(info => info?.address === address) })
+      hasRoute: vworldRouteReady(config.vworld) })
     if (reason) { lanes[kind].state = reason; return false }
     lanes[kind].state = 'running'; return true
   }

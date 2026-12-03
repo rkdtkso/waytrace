@@ -9,7 +9,7 @@
   "enrichment": false,
   "mapTileCache": { "maxBytes": 536870912, "memoryLimit": 67108864, "preload": true, "esriEnabled": false },
   "groundTerrain": { "enabled": false, "directory": "/private/path/terrain/fabdem-v1-2-korea", "pythonPath": "/private/path/terrain-runtime/bin/python" },
-  "vworld": { "apiKey": "", "enabled": false, "sourceAddress": "", "search": false, "imagery": false, "preload": true, "cache": { "maxBytes": 536870912, "memoryLimit": 134217728 } },
+  "vworld": { "apiKey": "", "enabled": false, "sourceAddress": "", "proxyUrl": "", "search": false, "imagery": false, "preload": true, "cache": { "maxBytes": 536870912, "memoryLimit": 134217728 } },
   "usedRailLines": [],
   "opensky": { "clientId": "", "clientSecret": "" },
   "codex": false,

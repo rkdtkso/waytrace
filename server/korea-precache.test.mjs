@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createKoreaMask, nextKoreaTile, koreaModelLinks } from './korea-precache-plan.mjs'
 import { KoreaPrecacheStore } from './korea-precache-store.mjs'
 import { createMapActivity, mapRecentlyActive } from './map-activity.mjs'
-import { runKoreaPrecache, cachePauseReason } from './precache-korea.mjs'
+import { runKoreaPrecache, cachePauseReason, vworldRouteReady } from './precache-korea.mjs'
 import { createApiServer } from './app.mjs'
 import { TimelineStore } from './store.mjs'
 import { COOKIE, createSession } from './auth.mjs'
@@ -80,6 +80,15 @@ test('the worker yields to map activity, disk reserve, cache budget and unavaila
   assert.equal(cachePauseReason({...base,hasRoute:false}), 'network-wait')
 })
 
+test('route readiness respects direct bindings and bypasses them for a configured proxy', () => {
+  const interfaces = { test: [{ address: '192.0.2.1' }], empty: undefined }
+  assert.equal(vworldRouteReady({}, interfaces), true)
+  assert.equal(vworldRouteReady({ sourceAddress: '192.0.2.1' }, interfaces), true)
+  assert.equal(vworldRouteReady({ sourceAddress: '192.0.2.2' }, interfaces), false)
+  assert.equal(vworldRouteReady({ sourceAddress: '192.0.2.2', proxyUrl: '   ' }, interfaces), false)
+  assert.equal(vworldRouteReady({ sourceAddress: '192.0.2.2', proxyUrl: 'socks5h://proxy.test:1080' }, interfaces), true)
+})
+
 function services(calls) {
   const result=body=>({body:Buffer.from(body),cache:'MISS',cacheable:true,expires:Date.now()+3600000})
   return {
@@ -90,7 +99,7 @@ function services(calls) {
 }
 test('the worker prepares both sources without opening timeline records and resumes after stopping', async t => {
   const dir=await mkdtemp(join(tmpdir(),'waytrace-korea-run-'));t.after(()=>rm(dir,{recursive:true,force:true}))
-  const config={databasePath:join(dir,'timeline.db'),koreaPrecache:{enabled:true,directory:join(dir,'worker'),minFreeBytes:0},mapTileCache:{maxBytes:GiB},vworld:{cache:{maxBytes:GiB}}}
+  const config={databasePath:join(dir,'timeline.db'),koreaPrecache:{enabled:true,directory:join(dir,'worker'),minFreeBytes:0},mapTileCache:{maxBytes:GiB},vworld:{sourceAddress:'192.0.2.2',proxyUrl:'socks5h://proxy.test:1080',cache:{maxBytes:GiB}}}
   const first=[];await runKoreaPrecache(config,{maxSteps:4,services:services(first)})
   assert.ok(first.some(p=>p.startsWith('vworld/')));assert.ok(first.includes('TG9ENA.json'))
   assert.ok(first.includes('TG9ENA/a.b3dm'))
@@ -100,6 +109,24 @@ test('the worker prepares both sources without opening timeline records and resu
   const after=JSON.parse(await readFile(join(dir,'worker/status.json')))
   assert.ok(after.counters.satellite>before.counters.satellite);assert.notDeepEqual(after.cursor,before.cursor)
   await assert.rejects(stat(config.databasePath),{code:'ENOENT'})
+})
+
+test('proxy failures preserve the cursor and leave model jobs pending for retry', async t => {
+  const dir=await mkdtemp(join(tmpdir(),'waytrace-korea-proxy-failure-'));t.after(()=>rm(dir,{recursive:true,force:true}))
+  const config={databasePath:join(dir,'timeline.db'),koreaPrecache:{enabled:true,directory:join(dir,'worker'),minFreeBytes:0},mapTileCache:{maxBytes:GiB},vworld:{sourceAddress:'192.0.2.2',proxyUrl:'socks5h://proxy.test:1080',cache:{maxBytes:GiB}}}
+  const mock=services([]), calls=[]
+  let release
+  const bothStarted=new Promise(resolve=>{release=resolve})
+  const fail=async kind=>{calls.push(kind);if(calls.length===2)release();await bothStarted;throw Error('proxy unavailable')}
+  mock.source.get=()=>fail('model')
+  mock.tiles.get=()=>fail('satellite')
+  await runKoreaPrecache(config,{maxSteps:2,services:mock})
+  const status=JSON.parse(await readFile(join(dir,'worker/status.json')))
+  assert.deepEqual(calls.sort(),['model','satellite'])
+  assert.equal(status.counters.errors,2);assert.equal(status.counters.satellite,0);assert.equal(status.cursor,null)
+  assert.equal(status.lanes.satellite.state,'network-wait');assert.equal(status.lanes.models.state,'network-wait')
+  const store=new KoreaPrecacheStore(join(dir,'worker/progress.db'))
+  try { assert.equal(store.get('counters').errors,2);assert.equal(store.get('satelliteCursor'),null);assert.equal(store.counts().find(row=>row.status==='pending').count,1);assert.equal(store.next(),undefined) } finally { store.close() }
 })
 
 test('a live map pauses national requests and a stop signal releases the worker', async t => {

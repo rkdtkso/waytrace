@@ -19,7 +19,7 @@ export function initialConfig({ password, origin = 'http://127.0.0.1:5173', data
     // Importing coordinates must not start third-party analysis without opting in.
     enrichment: false,
     mapTileCache: { maxBytes: 536870912, memoryLimit: 67108864, preload: true, esriEnabled: false },
-    vworld: { apiKey: vworldKey.trim(), enabled, sourceAddress: '', search: enabled, imagery: enabled, preload: true, cache: { maxBytes: 536870912, memoryLimit: 134217728 } },
+    vworld: { apiKey: vworldKey.trim(), enabled, sourceAddress: '', proxyUrl: '', search: enabled, imagery: enabled, preload: true, cache: { maxBytes: 536870912, memoryLimit: 134217728 } },
     groundTerrain: { enabled: false },
     koreaPrecache: { enabled: false, minFreeBytes: 16106127360 },
   })

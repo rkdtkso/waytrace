@@ -6,17 +6,32 @@ import { createVworldAssetCache } from './vworld-cache.mjs'
 import { createVworldPreloader } from './vworld-preload.mjs'
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { SocksProxyAgent } from 'socks-proxy-agent'
 
 const ROOT = 'https://cdn.vworld.kr/TDServer/services/map4/'
 const LIMIT = 64 * 1024 * 1024
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 
-async function download(url, { localAddress, origin, signal, headers = {} }) {
+async function download(url, { localAddress, agent, origin, signal, headers = {} }) {
   return new Promise((resolve, reject) => {
-    const request = httpsRequest(url, { localAddress: localAddress || undefined, family: 4, signal, headers: { Referer: `${origin}/`, 'User-Agent': 'Waytrace/1.0', 'Accept-Encoding': 'identity', ...headers }, timeout: 25000 }, response => {
+    let request, settled = false
+    const finish = (error, value) => {
+      if (settled) return
+      settled = true; signal?.removeEventListener('abort', abort)
+      if (error) reject(error); else resolve(value)
+    }
+    const abort = () => {
+      const error = new Error('Provider request aborted')
+      request?.destroy(error); finish(error)
+    }
+    if (signal?.aborted) { abort(); return }
+    // A ClientRequest can defer its error until an agent finishes connecting.
+    // Settle cancellation immediately even while the SOCKS handshake is pending.
+    signal?.addEventListener('abort', abort, { once: true })
+    request = httpsRequest(url, { localAddress: localAddress || undefined, agent, family: 4, headers: { Referer: `${origin}/`, 'User-Agent': 'Waytrace/1.0', 'Accept-Encoding': 'identity', ...headers }, timeout: 25000 }, response => {
       const chunks = []; let size = 0
       response.on('data', chunk => { size += chunk.length; if (size > LIMIT) request.destroy(new Error('Resource too large')); else chunks.push(chunk) })
-      response.on('error', reject)
+      response.on('error', error => finish(error))
       response.on('end', () => {
         try {
           let body = Buffer.concat(chunks)
@@ -24,12 +39,12 @@ async function download(url, { localAddress, origin, signal, headers = {} }) {
           if (encoding === 'gzip') body = gunzipSync(body, options)
           else if (encoding === 'br') body = brotliDecompressSync(body, options)
           else if (encoding === 'deflate') body = inflateSync(body, options)
-          resolve({ status: response.statusCode, headers: response.headers, body })
-        } catch (error) { reject(error) }
+          finish(null, { status: response.statusCode, headers: response.headers, body })
+        } catch (error) { finish(error) }
       })
     })
     request.on('timeout', () => request.destroy(new Error('Provider timeout')))
-    request.on('error', reject); request.end()
+    request.on('error', error => finish(error)); request.end()
   })
 }
 
@@ -99,7 +114,16 @@ export function createVworldSource({ config, downloadImpl = download }) {
   const options = config.vworld || {}, key = options.apiKey
   const enabled = options.enabled !== false && typeof key === 'string' && UUID.test(key)
   const controller = new AbortController()
-  const transport = { localAddress: options.sourceAddress, origin: config.origin, signal: controller.signal }
+  let agent
+  if (options.proxyUrl) {
+    try {
+      const proxy = new URL(options.proxyUrl)
+      if (proxy.protocol !== 'socks5h:' || !proxy.hostname || proxy.pathname && proxy.pathname !== '/' || proxy.search || proxy.hash) throw new Error('Invalid proxy')
+      // Resolve provider names inside the Korean tunnel. Never fall back to a direct connection.
+      agent = new SocksProxyAgent(proxy, { keepAlive: true, timeout: 25000, maxSockets: 8, maxTotalSockets: 8, maxFreeSockets: 2 })
+    } catch { throw new HttpError(503, '브이월드 프록시 설정을 확인해 주세요. socks5h:// 형식이 필요합니다.') }
+  }
+  const transport = { localAddress: agent ? undefined : options.sourceAddress, ...(agent ? { agent } : {}), origin: config.origin, signal: controller.signal }
   const foreground = [], background = []
   const cache = createVworldAssetCache({ directory: enabled ? options.cache?.directory ?? (config.databasePath ? join(dirname(config.databasePath), 'vworld-3d') : null) : null, maxBytes: options.cache?.maxBytes, memoryLimit: options.cache?.memoryLimit })
   let active = 0, activeWarm = 0, closed = false, catalogPromise = null, catalogUntil = 0
@@ -171,6 +195,6 @@ export function createVworldSource({ config, downloadImpl = download }) {
     warm: (center, zoom, bounds) => enabled && options.preload !== false ? preloader.warm(center, zoom, bounds) : 0,
     drain: async () => { await preloader.drain(); await cache.drain() },
     stats: () => ({ cache: cache.stats(), preload: preloader.stats() }),
-    close() { closed = true; controller.abort(); preloader.close(); cache.close(); for (const task of [...foreground.splice(0), ...background.splice(0)]) task.reject(new HttpError(503, '3D 연결이 종료되었습니다.')) },
+    close() { closed = true; controller.abort(); agent?.destroy(); preloader.close(); cache.close(); for (const task of [...foreground.splice(0), ...background.splice(0)]) task.reject(new HttpError(503, '3D 연결이 종료되었습니다.')) },
   }
 }
