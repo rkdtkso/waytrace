@@ -63,6 +63,13 @@ export function createVworldServices({ key, origin, enabled, options, receive })
       if (!vworldImageryCoverage(z, x, y)) throw new HttpError(404, '이 지역은 세계 위성사진으로 표시합니다.')
       const url = new URL(`https://api.vworld.kr/req/wmts/1.0.0/${key}/Satellite/${z}/${y}/${x}.jpeg`)
       const result = await receive(url), headers = {}
+      // WMTS reports unavailable imagery as HTTP 200 + an OWS XML exception.
+      // Only an explicit missing-file code is absence; auth/quota failures must retry.
+      const text=result.body.subarray(0,65536).toString('utf8').replace(/^\uFEFF/,'')
+      if(/<(?:[\w-]+:)?ExceptionReport\b/i.test(text)){
+        if(/<(?:[\w-]+:)?Exception\b[^>]*\bexceptionCode\s*=\s*["']FileNotFound["']/i.test(text))throw new HttpError(404,'이 지역에는 브이월드 위성사진이 없습니다.','IMAGERY_MISSING')
+        throw new HttpError(502,'브이월드 위성사진 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.','IMAGERY_PROVIDER_ERROR')
+      }
       for (const name of ['content-type', 'cache-control', 'etag', 'expires', 'age']) if (typeof result.headers?.[name] === 'string') headers[name] = result.headers[name]
       return new Response(result.body, { status: 200, headers })
     },

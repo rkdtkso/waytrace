@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createKoreaMask, nextKoreaTile, koreaModelLinks } from './korea-precache-plan.mjs'
@@ -109,6 +109,47 @@ test('the worker prepares both sources without opening timeline records and resu
   const after=JSON.parse(await readFile(join(dir,'worker/status.json')))
   assert.ok(after.counters.satellite>before.counters.satellite);assert.notDeepEqual(after.cursor,before.cursor)
   await assert.rejects(stat(config.databasePath),{code:'ENOENT'})
+})
+
+test('missing satellite tile is recorded and traversal resumes at the next valid tile', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'waytrace-korea-missing-')); t.after(() => rm(dir, { recursive: true, force: true }))
+  const worker = join(dir, 'worker'), db = join(worker, 'progress.db')
+  const config = { databasePath: join(dir, 'timeline.db'), koreaPrecache: { enabled: true, directory: worker, minFreeBytes: 0 }, mapTileCache: { maxBytes: GiB }, vworld: { cache: { maxBytes: GiB } } }
+  const mask = createKoreaMask(JSON.parse(await readFile(new URL('./data/korea-preload-boundary.geojson', import.meta.url))))
+  const start = { z: 15, x: 28064, y: 12576 }, missing = nextKoreaTile(start, mask), next = nextKoreaTile(missing.cursor, mask)
+  assert.deepEqual(missing.tile, { provider: 'vworld', ...start }); assert.ok(next)
+  await mkdir(worker, { recursive: true })
+  const initial = new KoreaPrecacheStore(db); initial.set('satelliteCursor', start); initial.close()
+  const calls = []
+  async function runTile(expectMissing) {
+    const controller = new AbortController(), mock = services([])
+    let timer
+    mock.source.get = async () => ({ body: Buffer.from('{"root":{}}'), cache: 'MISS', cacheable: true, expires: Date.now() + 60000 })
+    mock.tiles.get = async tile => {
+      assert.equal(tile.provider, 'vworld'); calls.push(tile)
+      timer = setTimeout(() => controller.abort(), 30)
+      if (expectMissing) throw Object.assign(new Error('service area unavailable'), { status: 404 })
+      return { body: Buffer.from('pixels'), cache: 'MISS', cacheable: true, expires: Date.now() + 60000 }
+    }
+    try { await runKoreaPrecache(config, { signal: controller.signal, services: mock }) }
+    finally { clearTimeout(timer) }
+  }
+  await runTile(true)
+  let store = new KoreaPrecacheStore(db)
+  try {
+    assert.deepEqual(store.get('satelliteCursor'), missing.cursor)
+    assert.deepEqual(store.db.prepare('SELECT key FROM missing_tiles').all().map(row => row.key), ['vworld-15-28064-12576'])
+    assert.equal(store.get('counters').missing, 1); assert.equal(store.get('counters').errors, 0)
+  } finally { store.close() }
+  await runTile(false)
+  store = new KoreaPrecacheStore(db)
+  try {
+    assert.deepEqual(calls, [missing.tile, next.tile]); assert.deepEqual(store.get('satelliteCursor'), next.cursor)
+    assert.equal(store.get('counters').satellite, 1); assert.equal(store.get('counters').missing, 1); assert.equal(store.get('counters').errors, 0)
+    assert.deepEqual(store.db.prepare('SELECT key FROM missing_tiles').all().map(row => row.key), ['vworld-15-28064-12576'])
+  } finally { store.close() }
+  const status = JSON.parse(await readFile(join(worker, 'status.json')))
+  assert.notEqual(status.lanes.satellite.state, 'complete')
 })
 
 test('proxy failures preserve the cursor and leave model jobs pending for retry', async t => {

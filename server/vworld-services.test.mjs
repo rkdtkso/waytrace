@@ -18,6 +18,13 @@ const tileAt = (lng, lat, z = 17) => ({ z, x: Math.floor((lng + 180) / 360 * 2 *
 const tile = tileAt(127.0018, 37.5043)
 const json = result => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ response: { status: 'OK', result } })) })
 
+test('WMTS HTTP-200 FileNotFound exceptions are missing imagery; auth and quota exceptions remain retryable',async t=>{
+  for(const code of ['FileNotFound','InvalidKey','AccessDenied','NoApplicableCode','QuotaExceeded']){
+    const source=createVworldSource({config,archive:null,downloadImpl:async()=>({status:200,headers:{'content-type':'application/xml;charset=UTF-8'},body:Buffer.from(`<?xml version="1.0"?><ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows/1.1"><ows:Exception locator="" exceptionCode='${code}'><ows:ExceptionText>provider detail ${key}</ows:ExceptionText></ows:Exception></ows:ExceptionReport>`)})})
+    try{await assert.rejects(source.imagery(tile.z,tile.x,tile.y),error=>error.status===(code==='FileNotFound'?404:502)&&!error.message.includes(key))}finally{source.close()}
+  }
+})
+
 test('place search uses private Korean transport, coalesces requests and excludes unsafe/missing points', async () => {
   const calls = []
   const source = createVworldSource({ config, downloadImpl: async (url, options) => {
