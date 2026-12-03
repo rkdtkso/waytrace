@@ -10,6 +10,7 @@ import { runKoreaPrecache, cachePauseReason, vworldRouteReady } from './precache
 import { createApiServer } from './app.mjs'
 import { TimelineStore } from './store.mjs'
 import { COOKIE, createSession } from './auth.mjs'
+import { DatabaseSync } from 'node:sqlite'
 
 const GiB = 1024 ** 3
 const square = (a, b, c, d) => [[a,b],[c,b],[c,d],[a,d],[a,b]]
@@ -22,6 +23,15 @@ async function parallelFixture(t,extra={}){
  const store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'));store.add([{path:'TG9ENA.json',kind:'metadata',priority:-1}]);store.finish('TG9ENA.json');store.set('satelliteCursor',{z:15,x:28064,y:12576});store.close()
  return config
 }
+
+test('raster slots refill before a slow head request finishes without advancing its checkpoint',async t=>{
+ const config=await parallelFixture(t,{satelliteConcurrency:3}),mock=services([]),controller=new AbortController()
+ let release,notify,count=0;const head=new Promise(r=>{release=r}),fourth=new Promise(r=>{notify=r})
+ mock.tiles.get=async()=>{const index=count++;if(index===0)await head;else await new Promise(r=>setTimeout(r,5));if(index===3)notify();return{body:Buffer.from('pixels'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ const run=runKoreaPrecache(config,{signal:controller.signal,services:mock})
+ const timeout=setTimeout(()=>{controller.abort();release()},3000)
+ try{await fourth;const db=new DatabaseSync(join(config.koreaPrecache.directory,'progress.db'),{readOnly:true});try{assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM state WHERE key='satelliteCursor'").get().value),{z:15,x:28064,y:12576})}finally{db.close()};assert.ok(count>3)}finally{controller.abort();release();await run;clearTimeout(timeout)}
+})
 
 test('parallel raster commits only the successful prefix and retries an out-of-order failure',async t=>{
  const config=await parallelFixture(t,{satelliteConcurrency:3}),mock=services([]),calls=[]
@@ -48,8 +58,8 @@ test('a raster failure does not pause healthy model downloads',async t=>{
  const config=await parallelFixture(t),store=new KoreaPrecacheStore(join(config.koreaPrecache.directory,'progress.db'));store.add(Array.from({length:3},(_,i)=>({path:`TG9ENA/healthy-${i}.b3dm`,kind:'model',priority:0})));store.close()
  const mock=services([]),controller=new AbortController();let downloaded=0
  mock.tiles.get=async()=>{throw Error('imagery temporarily offline')}
- mock.source.get=async()=>{await new Promise(r=>setTimeout(r,5));downloaded++;return{body:Buffer.from('b3dm'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
- const timer=setTimeout(()=>controller.abort(),100)
+ mock.source.get=async()=>{await new Promise(r=>setTimeout(r,5));downloaded++;if(downloaded===3)setImmediate(()=>controller.abort());return{body:Buffer.from('b3dm'),cache:'MISS',cacheable:true,expires:Date.now()+60000}}
+ const timer=setTimeout(()=>controller.abort(),3000)
  try{await runKoreaPrecache(config,{signal:controller.signal,services:mock})}finally{clearTimeout(timer)}
  assert.equal(downloaded,3)
 })

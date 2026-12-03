@@ -46,13 +46,13 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   const directory = precacheDirectory(config), options = config.koreaPrecache ?? {}
   if (options.enabled !== true) throw Error('Korea pre-cache is not enabled in the private server configuration.')
   const concurrency={satellite:options.satelliteConcurrency??1,models:options.modelConcurrency??1},requestDelayMs=options.requestDelayMs??150
-  if(Object.values(concurrency).some(n=>!Number.isInteger(n)||n<1||n>4)||concurrency.satellite+concurrency.models>6||!Number.isInteger(requestDelayMs)||requestDelayMs<0||requestDelayMs>10000)throw Error('Invalid national download concurrency')
+  if(!Number.isInteger(concurrency.satellite)||concurrency.satellite<1||concurrency.satellite>32||!Number.isInteger(concurrency.models)||concurrency.models<1||concurrency.models>8||!Number.isInteger(requestDelayMs)||requestDelayMs<0||requestDelayMs>10000)throw Error('Invalid national download concurrency')
   await mkdir(directory, { recursive: true, mode: 0o700 })
   const store = new KoreaPrecacheStore(join(directory, 'progress.db'))
   const boundary = JSON.parse(await readFile(new URL('./data/korea-preload-boundary.geojson', import.meta.url)))
   const mask = createKoreaMask(boundary)
   const archive = createMapArchive(config)
-  const source = services.source ?? createVworldSource({ archive,warmConcurrency:concurrency.satellite+concurrency.models, config: { ...config, vworld: { ...config.vworld, cache: { ...config.vworld?.cache, memoryLimit: 32 * MiB } } } })
+  const source = services.source ?? createVworldSource({ archive,warmConcurrency:concurrency.satellite+concurrency.models,connectionLimit:Math.max(8,concurrency.satellite+concurrency.models+2),config: { ...config, vworld: { ...config.vworld, cache: { ...config.vworld?.cache, memoryLimit: 32 * MiB } } } })
   if (!source.imageryEnabled) { store.close(); source.close(); archive?.close(); throw Error('VWorld satellite imagery must be configured before pre-caching.') }
   const ground = services.ground ?? createGroundTerrain(config.groundTerrain)
   const tileDir = config.mapTileCache?.directory ?? join(dirname(config.databasePath), 'map-tiles')
@@ -108,11 +108,14 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     }
   }
   async function satelliteStep() {
-    const batch=[];let cursor=store.get('satelliteCursor')
-    for(let i=0;i<concurrency.satellite;i++){const next=nextKoreaTile(cursor,mask);if(!next)break;batch.push(next);cursor=next.cursor}
-    if(!batch.length){lanes.satellite.state='complete';return false}
-    lanes.satellite.zoom=batch[0].tile.z
-    const done=await Promise.all(batch.map(async next=>{
+    const entries=[];let cursor=store.get('satelliteCursor'),committed=0,failed=false
+    const window=Number.isFinite(maxSteps)||concurrency.satellite===1?concurrency.satellite:concurrency.satellite*4
+    const claim=()=>{
+      if(closed||signal?.aborted||failed||entries.length>=window)return null
+      const next=nextKoreaTile(cursor,mask);if(!next)return null
+      cursor=next.cursor;const entry={...next,done:false};entries.push(entry);lanes.satellite.zoom=next.tile.z;return entry
+    }
+    const fetchTile=async next=>{
       try{
         const result=await tiles.get(next.tile,'warm');if(closed||signal?.aborted)return false;record('satellite',result)
         if(next.tile.z<=12&&!closed){try{record('ground',await tiles.get({...next.tile,provider:'ground'},'warm'))}catch{counters.errors++}}
@@ -120,12 +123,19 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
       }catch(error){
         if(closed)return false
         if(error.status===404){counters.missing++;store.missingTile(next.tile);return true}
-        counters.errors++;retryAt.satellite=Date.now()+30000;lanes.satellite.state='network-wait';return false
+        counters.errors++;retryAt.satellite=Date.now()+30000;lanes.satellite.state='network-wait';failed=true;return false
+      }
+    }
+    await Promise.all(Array.from({length:concurrency.satellite},async()=>{
+      for(;;){const entry=claim();if(!entry)return;entry.done=await fetchTile(entry)
+        // Other slots keep flowing while the checkpoint waits for its earliest gap.
+        let checkpoint=null
+        while(committed<entries.length&&entries[committed].done)checkpoint=entries[committed++].cursor
+        if(checkpoint)store.set('satelliteCursor',checkpoint)
       }
     }))
-    // Never checkpoint past a failed tile even if a later parallel request succeeded.
-    for(let i=0;i<batch.length&&done[i];i++)store.set('satelliteCursor',batch[i].cursor)
-    return batch.length
+    if(!entries.length){lanes.satellite.state='complete';return false}
+    return entries.length
   }
   async function modelJob(job) {
     try {

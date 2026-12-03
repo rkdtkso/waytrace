@@ -96,3 +96,11 @@ test('national collector can use six background connections and preserve foregro
  const jobs=Array.from({length:8},(_,i)=>source.get(`TG9ENA/warm-${i}.b3dm`,'warm'))
  try{await new Promise(r=>setImmediate(r));assert.equal(started.length,6);await source.get('TG9ENA/visible.b3dm');assert.equal(started.length,7)}finally{release();await Promise.all(jobs);source.close()}
 })
+
+test('large collector pool retains its own cap and reserves foreground slots',async()=>{
+ let active=0,peak=0,release;const gate=new Promise(r=>{release=r})
+ const source=createVworldSource({config:{vworld:{apiKey:key}},warmConcurrency:36,connectionLimit:38,downloadImpl:async url=>{peak=Math.max(peak,++active);if(url.pathname.includes('warm'))await gate;active--;return{status:200,headers:{'cache-control':'max-age=60'},body:Buffer.from('b3dm pixels')}}})
+ const jobs=Array.from({length:40},(_,i)=>source.get(`TG9ENA/warm-${i}.b3dm`,'warm'))
+ try{await new Promise(r=>setImmediate(r));assert.equal(peak,36);await source.get('TG9ENA/foreground.b3dm');assert.equal(peak,37)}finally{release();await Promise.all(jobs);source.close()}
+ assert.throws(()=>createVworldSource({config:{},warmConcurrency:40,connectionLimit:40}))
+})
