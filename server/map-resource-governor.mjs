@@ -38,7 +38,7 @@ for (;;) {
     // API cache maintenance is outside the two worker cgroups. Bound it while
     // uploads have priority so it cannot consume the workers' entire CPU margin.
     if (apiLimited !== archiveFirst) {
-      await execute('systemctl',['--user','set-property','--runtime','waytrace-api.service',`CPUQuota=${archiveFirst?'20%':'infinity'}`],{timeout:5000})
+      await execute('systemctl',['--user','set-property','--runtime','waytrace-api.service',`CPUQuota=${archiveFirst?'20%':''}`],{timeout:5000})
       apiLimited = archiveFirst
     }
     const budget = mapCpuBudget({ cores, hostUsage, mapUsage, previous: quota, archiveFirst })
