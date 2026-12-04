@@ -3,7 +3,7 @@ import { availableParallelism, homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mapCpuBudget } from './map-resource-policy.mjs'
+import { mapCpuBudget, mapWorkload } from './map-resource-policy.mjs'
 
 const execute = promisify(execFile), cores = availableParallelism()
 const units = ['waytrace-precache.service', 'waytrace-archive.service']
@@ -33,15 +33,16 @@ for (;;) {
     if (ticks <= 0) { previous = next; continue }
     const hostUsage = cores * (1 - (next.idle - previous.idle) / ticks)
     const mapUsage = next.group.reduce((sum,n,i) => sum + Math.max(0,n-previous.group[i]),0) / ((next.time-previous.time)*1000)
-    let archiveFirst = false
-    try { archiveFirst = JSON.parse(await readFile(join(precacheDirectory,'status.json'),'utf8')).archiveBacklog?.paused === true } catch {}
+    let progress = null
+    try { progress = JSON.parse(await readFile(join(precacheDirectory,'status.json'),'utf8')) } catch {}
+    const workload = mapWorkload(progress), archiveFirst = workload.archiveFirst
     // API cache maintenance is outside the two worker cgroups. Bound it while
     // uploads have priority so it cannot consume the workers' entire CPU margin.
     if (apiLimited !== archiveFirst) {
       await execute('systemctl',['--user','set-property','--runtime','waytrace-api.service',`CPUQuota=${archiveFirst?'20%':''}`],{timeout:5000})
       apiLimited = archiveFirst
     }
-    const budget = mapCpuBudget({ cores, hostUsage, mapUsage, previous: quota, archiveFirst })
+    const budget = mapCpuBudget({ cores, hostUsage, mapUsage, previous: quota, archiveFirst, collectorShare:workload.collectorShare, collectorPaused:workload.collectorPaused })
     const key = `${budget.collector}/${budget.archive}`
     if (key !== applied) {
       // Apply reductions first so the combined budget never overshoots on a rebalance.
@@ -51,7 +52,7 @@ for (;;) {
       applied = key
     }
     quota = budget.total
-    const status = { updatedAt:new Date().toISOString(), targetHostPercent:80, hostPercent:hostUsage/cores*100, ...budget }
+    const status = { updatedAt:new Date().toISOString(), targetHostPercent:80, hostPercent:hostUsage/cores*100, workload, ...budget }
     await writeFile(join(directory,'resource-budget.next.json'), JSON.stringify(status)+'\n', { mode:0o600 })
     await rename(join(directory,'resource-budget.next.json'),join(directory,'resource-budget.json'))
     previous = next
