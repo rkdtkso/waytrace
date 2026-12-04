@@ -10,6 +10,7 @@ import { createKoreaMask, nextKoreaTile, koreaModelLinks } from './korea-precach
 import { KoreaPrecacheStore } from './korea-precache-store.mjs'
 import { mapRecentlyActive } from './map-activity.mjs'
 import { createCacheInventory } from './cache-inventory.mjs'
+import { archiveFirst, ARCHIVE_PAUSE_BYTES, ARCHIVE_RESUME_BYTES } from './archive-priority.mjs'
 
 const MiB = 1024 ** 2, GiB = 1024 ** 3
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -72,6 +73,17 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   const lanes = { satellite: { state: 'starting' }, models: { state: 'starting' } }
   const retryAt={satellite:0,models:0}
   const activeJobs = new Map()
+  const archiveBacklog = { paused: !!archive && store.get('archivePaused',false), bytes: 0, pauseBytes: ARCHIVE_PAUSE_BYTES, resumeBytes: ARCHIVE_RESUME_BYTES }
+  let stagingBytes = 0, stagingCheckedAt = 0
+  let backlogCheckedAt = 0
+  function checkBacklog() {
+    if (!archive || Date.now() - backlogCheckedAt < 5000) return
+    archiveBacklog.bytes = archive.backlogBytes()
+    const paused = archiveFirst(archiveBacklog.bytes, archiveBacklog.paused)
+    if (paused !== archiveBacklog.paused) store.set('archivePaused',paused)
+    archiveBacklog.paused = paused
+    backlogCheckedAt = Date.now()
+  }
   function failure(error, { lane, kind, target, startedAt, attempt = 1, retryAt: retry = null }) {
     // Never persist raw error text, URLs, headers or credentials from providers.
     const safeCode = value => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,39}$/.test(value) ? value : null
@@ -100,7 +112,8 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     if (publishing) return publishing
     if (!force && Date.now() - statusAt < 5000) return
     statusAt = Date.now()
-    const status = { updatedAt: new Date().toISOString(), lanes, counters, concurrency,requestDelayMs,cacheBytes: inventory.bytes(), cacheInventory: inventory.status(), cacheLimits: limits, queue: store.counts(), cursor: store.get('satelliteCursor'), maxSatelliteZoom: 19,
+    const status = { updatedAt: new Date().toISOString(), lanes, counters, concurrency,requestDelayMs,cacheBytes: inventory.bytes(), cacheInventory: inventory.status(), archiveBacklog, cacheLimits: limits,
+      cachePool: { mode:archive?.spoolActive()?'upload-spool':'local-cache', maxBytes:archive?.spoolActive()?archive.options.uploadSpool.maxBytes:limits.satellite+limits.models, stagingBytes }, queue: store.counts(), cursor: store.get('satelliteCursor'), maxSatelliteZoom: 19,
       activeModels: [...activeJobs].map(([path, startedAt]) => ({ path, startedAt: new Date(startedAt).toISOString(), elapsedMs: Date.now() - startedAt })), recentErrors: store.recentErrors() }
     publishing = writeFile(join(directory, 'status.next.json'), JSON.stringify(status, null, 2) + '\n', { mode: 0o600 })
       .then(() => rename(join(directory, 'status.next.json'), join(directory, 'status.json'))).finally(() => { publishing = null })
@@ -108,13 +121,18 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   }
   async function ready(kind) {
     if (closed || signal?.aborted || steps >= maxSteps) return false
+    checkBacklog()
+    if (archiveBacklog.paused) { lanes[kind].state = 'archive-first'; return false }
     if (archive && Date.now() - markerCheckedAt >= 5000) {
       markerCheckedAt = Date.now()
       try { evictedAt = (await stat(join(archive.options.directory, 'evicted'))).mtimeMs } catch (error) { if (error.code !== 'ENOENT') throw error }
     }
     if (inventory.due(evictedAt)) refreshInBackground()
+    const spool = archive?.spoolActive()
+    if (spool && Date.now()-stagingCheckedAt>=5000) { stagingBytes=await cacheDiskBytes(join(archive.options.directory,'staging'));stagingCheckedAt=Date.now() }
+    const bytes=inventory.bytes()
     const disk = await statfs(directory)
-    const reason = cachePauseReason({ used: inventory.bytes()[kind], limit: limits[kind], freeBytes: disk.bavail * disk.bsize,
+    const reason = cachePauseReason({ used: spool?bytes.satellite+bytes.models+stagingBytes:bytes[kind], limit: spool?archive.options.uploadSpool.maxBytes:limits[kind], freeBytes: disk.bavail * disk.bsize,
       minFreeBytes: options.minFreeBytes ?? 15 * GiB, active: await mapRecentlyActive(directory), retryAt:retryAt[kind],
       hasRoute: vworldRouteReady(config.vworld) })
     if (reason) { lanes[kind].state = reason; return false }
@@ -198,6 +216,12 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
   }
   const heartbeat = setInterval(() => { void publish().catch(() => console.error('Precache status update failed')) }, 5000)
   try {
+    checkBacklog()
+    while (archiveBacklog.paused && !closed) {
+      lanes.satellite.state = lanes.models.state = 'archive-first'
+      await publish(); await pause(1000); checkBacklog()
+    }
+    if (closed) return
     lanes.satellite.state = lanes.models.state = 'checking-cache'
     await publish(true)
     try { await inventory.refresh() } catch (error) { if (!closed) throw error; return }
@@ -206,9 +230,9 @@ export async function runKoreaPrecache(config, { signal, maxSteps = Infinity, se
     await Promise.all([lane('satellite', satelliteStep), ...Array.from({length:concurrency.models},()=>lane('models', modelStep))])
   } finally {
     clearInterval(heartbeat)
-    stop(); await source.drain(); await tiles.drain(); await inventory.drain().catch(() => {}); archive?.close(); await publishing
+    stop(); await source.drain(); await tiles.drain(); await inventory.drain().catch(() => {}); await publishing
     if (signal?.aborted) for (const lane of Object.values(lanes)) lane.state = 'stopped'
-    store.set('counters', counters); await publish(true); store.close()
+    store.set('counters', counters); await publish(true); archive?.close(); store.close()
     signal?.removeEventListener('abort', stop)
   }
 }

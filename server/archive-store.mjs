@@ -120,5 +120,9 @@ export class ArchiveCatalog {
     const rows = this.db.prepare('SELECT state,count(*) AS packs,coalesce(sum(bytes),0) AS bytes,coalesce(sum(entries),0) AS entries FROM packs GROUP BY state').all()
     return { packs: rows, pending: this.db.prepare("SELECT value FROM counters WHERE key='pending'").get().value, pendingBytes:this.db.prepare("SELECT value FROM counters WHERE key='pendingBytes'").get().value, invalidations:this.db.prepare('SELECT count(*) AS n FROM tombstones WHERE at>uploaded_at').get().n, items: this.db.prepare("SELECT value FROM counters WHERE key='items'").get().value }
   }
+  backlogBytes() {
+    return this.db.prepare("SELECT value FROM counters WHERE key='pendingBytes'").get().value +
+      this.db.prepare("SELECT coalesce(sum(bytes),0) AS bytes FROM packs WHERE state='sealed'").get().bytes
+  }
   close() { this.db.close() }
 }

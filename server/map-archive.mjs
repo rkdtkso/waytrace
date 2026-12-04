@@ -60,6 +60,8 @@ export function createMapArchive(config, { remote: injectedRemote } = {}) {
   const touched = new Map()
   let closed = false
   return {
+    backlogBytes: () => catalog.backlogBytes(),
+    spoolActive: () => !!options.uploadSpool && !catalog.getState('uploadSpoolComplete',false),
     async read(namespace, key) {
       if (closed || !archiveKey(namespace, key)) return null
       const token = `${namespace}:${key}`

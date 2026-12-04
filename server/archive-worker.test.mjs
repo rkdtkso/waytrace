@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { ArchiveCatalog } from './archive-store.mjs'
 import { createMapArchive, archiveOptions, encodeArchiveRecord, decodeArchiveRecord } from './map-archive.mjs'
-import { sealArchivePack, uploadArchivePack, pruneArchivedCaches, validateManifest, runArchiveWorker } from './archive-worker.mjs'
+import { sealArchivePack, uploadArchivePack, pruneArchivedCaches, validateManifest, runArchiveWorker, evictVerifiedEntries, finishUploadSpool } from './archive-worker.mjs'
 
 const etag = body => `"${createHash('sha256').update(body).digest('hex')}"`
 async function fixture(t) {
@@ -46,6 +46,48 @@ test('pending byte accounting deduplicates notifications and follows updates and
  assert.equal(f.catalog.stats().pending,1);assert.equal(f.catalog.stats().pendingBytes,9216)
  f.catalog.forget('raster',key)
  assert.equal(f.catalog.stats().pending,0);assert.equal(f.catalog.stats().pendingBytes,0)
+})
+
+test('archive-first uploads sealed packs before routine pruning and cache seeding',async t=>{
+ const f=await fixture(t),old='vworld-14-14000-6300',next='vworld-14-14000-6301'
+ const remote={ensure:async()=>{},upload:async(path)=>{const b=await readFile(path);return{size:b.length,md5:createHash('md5').update(b).digest('hex')}}}
+ await f.make(old);await sealArchivePack(f.catalog,f.options,f.paths);await uploadArchivePack(f.catalog,f.options,remote,f.catalog.sealed()[0])
+ await f.make(next);await sealArchivePack(f.catalog,f.options,f.paths)
+ f.catalog.note('models','a'.repeat(64),'"'+'b'.repeat(64)+'"','',21e9)
+ assert.ok(f.catalog.backlogBytes()>21e9)
+ await runArchiveWorker(f.config,{maxCycles:1,remote,pauseMs:1})
+ const status=JSON.parse(await readFile(join(f.options.directory,'status.json'),'utf8'))
+ assert.equal(status.archiveFirst,true);assert.equal(status.uploads,1);assert.equal(status.scanning,false)
+ assert.equal(status.localEvictions,0);assert.ok((await stat(join(f.paths.raster,old+'.tile'))).isFile())
+})
+
+test('spool eviction retains unverified and changed files and removes only verified exact versions',async t=>{
+ const f=await fixture(t),key='vworld-14-14000-6300',value=await f.make(key)
+ const manifest=await sealArchivePack(f.catalog,f.options,f.paths)
+ assert.equal(await evictVerifiedEntries(f.catalog,f.paths,manifest.entries),0)
+ const remote={upload:async path=>{const b=await readFile(path);return{size:b.length,md5:createHash('md5').update(b).digest('hex')}}}
+ await uploadArchivePack(f.catalog,f.options,remote,f.catalog.sealed()[0])
+ await writeFile(join(f.paths.raster,key+'.json'),JSON.stringify({...value.meta,expires:value.meta.expires+10000}))
+ assert.equal(await evictVerifiedEntries(f.catalog,f.paths,manifest.entries),0)
+ await writeFile(join(f.paths.raster,key+'.json'),JSON.stringify(value.meta))
+ assert.equal(await evictVerifiedEntries(f.catalog,f.paths,manifest.entries),1)
+ await assert.rejects(stat(join(f.paths.raster,key+'.tile')),{code:'ENOENT'})
+})
+
+test('the upload spool changes phase only after national source and remote verification complete',async t=>{
+ const f=await fixture(t);f.options.uploadSpool={maxBytes:60*1024**3}
+ const source=join(f.options.directory,'source');await mkdir(source);f.config.koreaPrecache={directory:source}
+ const progress={maxSatelliteZoom:19,lanes:{satellite:{state:'running'},models:{state:'complete'}},counters:{unstorable:0}}
+ const save=()=>writeFile(join(source,'status.json'),JSON.stringify(progress))
+ await save();assert.equal(await finishUploadSpool(f.catalog,f.config,f.options),false)
+ progress.lanes.satellite.state='complete';await save()
+ await f.make('vworld-14-14000-6300');await sealArchivePack(f.catalog,f.options,f.paths)
+ assert.equal(await finishUploadSpool(f.catalog,f.config,f.options),false)
+ const remote={upload:async path=>{const b=await readFile(path);return{size:b.length,md5:createHash('md5').update(b).digest('hex')}}}
+ await uploadArchivePack(f.catalog,f.options,remote,f.catalog.sealed()[0])
+ assert.equal(await finishUploadSpool(f.catalog,f.config,f.options,true),false)
+ assert.equal(await finishUploadSpool(f.catalog,f.config,f.options),true)
+ assert.equal(f.catalog.getState('uploadSpoolComplete'),true)
 })
 
 test('a failed manifest upload keeps both local copies and eviction protection, then resumes safely',async t=>{
@@ -150,6 +192,7 @@ test('disk reserve pauses still prune verified copies before waiting for more sp
  const remote={ensure:async()=>{},upload:async(path)=>{const b=await readFile(path);return{size:b.length,md5:createHash('md5').update(b).digest('hex')}}}
  await uploadArchivePack(f.catalog,f.options,remote,f.catalog.sealed()[0])
  f.config.mapArchive.minFreeBytes=2**52
+ f.catalog.note('models','a'.repeat(64),'"'+'b'.repeat(64)+'"','',21e9)
  await runArchiveWorker(f.config,{maxCycles:1,remote,pauseMs:1})
  const status=JSON.parse(await readFile(join(f.options.directory,'status.json'),'utf8'))
  assert.equal(status.state,'disk-reserve');assert.equal(status.localEvictions,1)

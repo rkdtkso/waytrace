@@ -11,11 +11,44 @@ import { createApiServer } from './app.mjs'
 import { TimelineStore } from './store.mjs'
 import { COOKIE, createSession } from './auth.mjs'
 import { DatabaseSync } from 'node:sqlite'
+import { ArchiveCatalog } from './archive-store.mjs'
 
 const GiB = 1024 ** 3
 const square = (a, b, c, d) => [[a,b],[c,b],[c,d],[a,d],[a,b]]
 const geometry = rings => ({ features: [{ geometry: { type: 'Polygon', coordinates: rings } }] })
 const area = [126, 33, 130, 39].map(n => n * Math.PI / 180)
+
+test('a large live archive backlog pauses requests before scanning, then collection resumes',async t=>{
+ const config=await parallelFixture(t),mock=services([]),controller=new AbortController()
+ config.mapArchive={enabled:true,directory:join(config.koreaPrecache.directory,'archive'),remote:'fixture:maps'}
+ const catalog=new ArchiveCatalog(join(config.mapArchive.directory,'catalog.db'));t.after(()=>catalog.close())
+ const key='a'.repeat(64),tag='"'+'b'.repeat(64)+'"';catalog.note('models',key,tag,'',21e9)
+ let scans=0,requests=0;mock.cacheDiskBytes=async()=>{scans++;return 0}
+ mock.tiles.get=async()=>{requests++;controller.abort();return{body:Buffer.from('pixels'),cache:'HIT',cacheable:true,expires:Date.now()+60000}}
+ const timer=setTimeout(()=>controller.abort(),15000),running=runKoreaPrecache(config,{signal:controller.signal,services:mock})
+ try{
+  let status
+  for(let i=0;i<200;i++){try{status=JSON.parse(await readFile(join(config.koreaPrecache.directory,'status.json')));break}catch{await new Promise(r=>setTimeout(r,10))}}
+  assert.equal(status.archiveBacklog.paused,true);assert.equal(status.lanes.satellite.state,'archive-first');assert.equal(scans,0);assert.equal(requests,0)
+  catalog.note('models',key,tag,'',14e9)
+  await running
+  assert.equal(requests,1);assert.equal(scans,2)
+ }finally{controller.abort();await running;clearTimeout(timer)}
+})
+
+test('upload mode shares one raw and staging budget instead of enforcing hot-cache partitions',async t=>{
+ const config=await parallelFixture(t),mock=services([]),controller=new AbortController()
+ config.mapTileCache.maxBytes=1024**2;config.vworld.cache.maxBytes=1024**2
+ config.mapArchive={enabled:true,directory:join(config.koreaPrecache.directory,'archive'),remote:'fixture:maps',uploadSpool:{maxBytes:60*1024**3}}
+ mock.cacheDiskBytes=async()=>100*1024**2
+ let requests=0
+ mock.tiles.get=async()=>{requests++;controller.abort();return{body:Buffer.from('pixels'),cache:'HIT',cacheable:true,expires:Date.now()+60000}}
+ const timer=setTimeout(()=>controller.abort(),3000)
+ try{await runKoreaPrecache(config,{signal:controller.signal,services:mock})}finally{clearTimeout(timer)}
+ assert.equal(requests,1)
+ const status=JSON.parse(await readFile(join(config.koreaPrecache.directory,'status.json')))
+ assert.equal(status.cachePool.mode,'upload-spool');assert.equal(status.cachePool.maxBytes,60*1024**3)
+})
 
 async function parallelFixture(t,extra={}){
  const dir=await mkdtemp(join(tmpdir(),'waytrace-parallel-'));t.after(()=>rm(dir,{recursive:true,force:true}))

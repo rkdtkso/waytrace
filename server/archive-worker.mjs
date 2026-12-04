@@ -8,6 +8,8 @@ import { archiveOptions, rawCachePaths, encodeArchiveRecord, RECORD_LIMIT } from
 import { createArchiveRemote, rcloneServeArgs } from './archive-remote.mjs'
 import { pruneCachedFiles } from './cache-budget.mjs'
 import { cacheDiskBytes } from './precache-korea.mjs'
+import { archiveFirst } from './archive-priority.mjs'
+import { withCacheLock } from './cache-lock.mjs'
 
 const MiB = 1024 ** 2
 const MANIFEST_LIMIT=4*MiB
@@ -118,6 +120,47 @@ export async function uploadArchivePack(catalog, options, remote, pack, { signal
   return manifest
 }
 
+/** Remove only the exact local version protected by a verified remote record. */
+export async function evictVerifiedEntries(catalog, paths, entries, signal) {
+  let removed=0
+  for(const entry of entries){
+    if(signal?.aborted)break
+    if(!archiveKey(entry.namespace,entry.key))continue
+    const directory=paths[entry.namespace],body=join(directory,entry.key+(entry.namespace==='models'?'.asset':'.tile')),meta=join(directory,entry.key+'.json')
+    try{
+      await withCacheLock(directory,entry.key,async()=>{
+        if(signal?.aborted)return
+        const value=JSON.parse(await readFile(meta,'utf8')),info=await stat(body),metaInfo=await stat(meta)
+        if(value.etag!==entry.etag||entry.revision&&archiveRevision(entry.namespace,value)!==entry.revision||info.size!==value.size||metaInfo.mtimeMs<info.mtimeMs||!catalog.canEvict(entry.namespace,entry.key,value.etag,value))return
+        await Promise.all([rm(body,{force:true}),rm(meta,{force:true})]);removed++
+      })
+    }catch{ /* Missing, locked, changed and unverified entries remain protected. */ }
+  }
+  return removed
+}
+
+async function evictExistingSpool(catalog,paths,signal,onRemoved){
+  for(const namespace of ['raster','models']){
+    let cursor=''
+    while(!signal?.aborted&&!catalog.getState('uploadSpoolComplete',false)){
+      const rows=catalog.db.prepare("SELECT i.namespace,i.key,i.etag,i.revision FROM items i JOIN packs p ON p.id=i.pack WHERE i.namespace=? AND i.key>? AND i.blocked=0 AND p.state='verified' ORDER BY i.key LIMIT 128").all(namespace,cursor)
+      if(!rows.length)break
+      cursor=rows.at(-1).key
+      await onRemoved(await evictVerifiedEntries(catalog,paths,rows,signal))
+    }
+  }
+}
+
+export async function finishUploadSpool(catalog,config,options,scanning=false){
+  if(catalog.getState('uploadSpoolComplete',false))return true
+  if(!options.uploadSpool||scanning||catalog.backlogBytes()||catalog.stats().invalidations)return false
+  try{
+    const progress=JSON.parse(await readFile(join(config.koreaPrecache?.directory??join(dirname(config.databasePath),'korea-precache'),'status.json'),'utf8'))
+    if(progress.maxSatelliteZoom!==19||progress.lanes?.satellite?.state!=='complete'||progress.lanes?.models?.state!=='complete'||progress.counters?.unstorable)return false
+    catalog.setState('uploadSpoolComplete',true);return true
+  }catch{return false}
+}
+
 async function recoverStaging(catalog, options) {
   const staging = join(options.directory, 'staging')
   await mkdir(staging, { recursive: true, mode: 0o700 })
@@ -163,10 +206,15 @@ export async function runArchiveWorker(config, { signal, maxCycles = Infinity, r
   const catalog = new ArchiveCatalog(join(options.directory,'catalog.db')), remote = injectedRemote ?? createArchiveRemote(options), paths = rawCachePaths(config)
   const statusPath = join(options.directory,'status.json')
   const state = { state:'starting',scanning:true,uploads:0,uploadErrors:0,uploadedBytes:0,localEvictions:0 }
-  let seed, cycles = 0, prunedAt = 0, sealedAt=Date.now()
+  let seed, sweep, cycles = 0, prunedAt = 0, sealedAt=Date.now()
+  const spoolActive=()=>!!options.uploadSpool&&!catalog.getState('uploadSpoolComplete',false)
   const publish = async () => atomicJson(statusPath,{...state,...catalog.stats(),updatedAt:new Date().toISOString()})
   const maybePrune=async()=>{
     if(Date.now()-prunedAt<=60000)return
+    const free = await statfs(options.directory)
+    // Drain the existing backlog before expensive full-cache housekeeping.
+    // Low-disk recovery still takes priority over packing another file.
+    if ((state.archiveFirst||spoolActive()) && free.bavail*free.bsize >= options.minFreeBytes+2*options.packBytes) return
     let needsPrune=true
     try {
       const progress=JSON.parse(await readFile(join(config.koreaPrecache?.directory??join(dirname(config.databasePath),'korea-precache'),'status.json'),'utf8')),disk=await statfs(options.directory)
@@ -177,10 +225,17 @@ export async function runArchiveWorker(config, { signal, maxCycles = Infinity, r
   }
   try {
     await remote.ensure({signal}); await recoverStaging(catalog,options)
-    seed = seedCaches(catalog,paths,signal).then(()=>{state.scanning=false}).catch(()=>{state.scanning=false;state.scanError=true})
+    const startSeed = () => { state.scanning=true;seed = seedCaches(catalog,paths,signal).then(()=>{state.scanning=false}).catch(()=>{state.scanning=false;state.scanError=true}) }
+    state.archiveFirst = archiveFirst(catalog.backlogBytes(), catalog.getState('archiveFirst',false))
+    state.storageMode=spoolActive()?'upload-spool':'local-cache'
+    if(spoolActive())sweep=evictExistingSpool(catalog,paths,signal,async n=>{state.localEvictions+=n;if(n)await writeFile(join(options.directory,'evicted'),String(Date.now()),{mode:0o600})}).catch(()=>{state.spoolSweepError=true})
+    if (!state.archiveFirst) startSeed(); else state.scanning=false
     await publish()
     while (!signal?.aborted && cycles++ < maxCycles) {
       try {
+        state.archiveFirst = archiveFirst(catalog.backlogBytes(), state.archiveFirst)
+        catalog.setState('archiveFirst',state.archiveFirst)
+        if (!state.archiveFirst && !seed) startSeed()
         // Prune before all pause paths so low disk cannot prevent its own recovery.
         await maybePrune()
         let pack = catalog.sealed()[0]
@@ -197,6 +252,11 @@ export async function runArchiveWorker(config, { signal, maxCycles = Infinity, r
         if (pack && !signal?.aborted) {
           state.state='uploading'; await publish()
           const manifest = await uploadArchivePack(catalog,options,remote,pack,{signal})
+          if(spoolActive()){
+            const n=await evictVerifiedEntries(catalog,paths,manifest.entries,signal)
+            state.localEvictions+=n
+            if(n)await writeFile(join(options.directory,'evicted'),String(Date.now()),{mode:0o600})
+          }
           state.uploads++; state.uploadedBytes += manifest.bytes
           state.state='running'; delete state.lastError
         } else state.state=state.scanning?'scanning':'idle'
@@ -205,10 +265,12 @@ export async function runArchiveWorker(config, { signal, maxCycles = Infinity, r
         state.uploadErrors++; state.state='retry-wait'; state.lastError='Drive upload or verification failed; local copies retained'
         await publish(); await sleep(30000,signal)
       }
-      await publish(); await sleep(pauseMs,signal)
+      await finishUploadSpool(catalog,config,options,state.scanning)
+      state.storageMode=spoolActive()?'upload-spool':'local-cache'
+      await publish(); await sleep(state.archiveFirst ? 0 : pauseMs,signal)
     }
   } finally {
-    await seed
+    await seed;await sweep
     state.state=signal?.aborted?'stopped':state.state
     await publish(); catalog.close()
   }

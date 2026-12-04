@@ -21,3 +21,12 @@ test('a host already over target leaves only minimum map quotas', () => {
   assert.equal(b.archive,1)
   assert.throws(()=>mapCpuBudget({ cores:0,hostUsage:0,mapUsage:0 }))
 })
+
+test('archive-first moves the existing CPU budget to uploads without raising the total',()=>{
+ const args={cores:4,hostUsage:3,mapUsage:1,previous:320}
+ const normal=mapCpuBudget(args),priority=mapCpuBudget({...args,archiveFirst:true})
+ assert.equal(priority.total,normal.total)
+ assert.equal(priority.collector,5)
+ assert.equal(priority.archive,priority.total-5)
+ assert.ok(priority.archive>normal.archive)
+})

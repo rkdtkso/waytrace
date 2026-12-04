@@ -41,6 +41,7 @@ export function validateArchiveOptions(options) {
   }
   if (options.packBytes < 1024 * 1024 || options.packBytes > 512 * 1024 * 1024) throw new Error('Invalid packBytes')
   if (options.maxStagingBytes < options.packBytes + MAX_RANGE) throw new Error('Invalid staging capacity')
+  if (options.uploadSpool !== undefined && (!options.uploadSpool || !Number.isSafeInteger(options.uploadSpool.maxBytes) || options.uploadSpool.maxBytes < options.maxStagingBytes)) throw new Error('Invalid shared upload spool capacity')
   return { ...options, rclonePath, httpOrigin: origin.origin, directory: dir }
 }
 
